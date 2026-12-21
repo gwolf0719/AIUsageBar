@@ -327,7 +327,7 @@ struct ClaudeProvider: Provider, CredentialSource {
 
 // MARK: - Gemini（Antigravity / agy：向本機執行中的 language_server 查詢）
 
-/// 只對 127.0.0.1 接受自簽憑證（Antigravity 的本機服務用自簽 TLS）。
+/// 只對 127.0.0.1 接受自簽憑證（舊版 Antigravity 的本機服務用自簽 TLS）。
 final class LocalhostTrust: NSObject, URLSessionDelegate {
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
@@ -352,10 +352,10 @@ struct GeminiProvider: Provider {
                   let csrf = Self.csrfToken(in: command) else { continue }
             let listening = shell("/usr/sbin/lsof", ["-nP", "-a", "-p", pid, "-iTCP", "-sTCP:LISTEN", "-Fn"]) ?? ""
             let ports = Set(listening.split(separator: "\n").compactMap { $0.split(separator: ":").last.flatMap { Int($0) } })
-            for port in ports.sorted() {
+            for base in Self.baseURLs(ports) {
                 func call(_ method: String) async -> Any? {
                     let result = try? await http(
-                        "https://127.0.0.1:\(port)/exa.language_server_pb.LanguageServerService/\(method)",
+                        "\(base)/exa.language_server_pb.LanguageServerService/\(method)",
                         method: "POST",
                         headers: ["Connect-Protocol-Version": "1", "X-Codeium-Csrf-Token": csrf],
                         json: ["metadata": ["ideName": "antigravity", "extensionName": "antigravity", "locale": "en"]],
@@ -374,6 +374,11 @@ struct GeminiProvider: Provider {
         }
         if pids.isEmpty { throw UsageError("Antigravity 未執行", needsLogin: true) }
         throw UsageError("Antigravity 本機服務沒有回應（可能尚未登入）", needsLogin: true)
+    }
+
+    /// 本機服務的網址：舊版是自簽 TLS，2.42 起只剩明文 HTTP（仍只聽 127.0.0.1），所以每個埠兩種都試。
+    static func baseURLs(_ ports: Set<Int>) -> [String] {
+        ports.sorted().flatMap { ["https://127.0.0.1:\($0)", "http://127.0.0.1:\($0)"] }
     }
 
     /// 本機服務的 CSRF 權杖：舊版在命令列參數 `--csrf_token`，2.34 起改放環境變數。

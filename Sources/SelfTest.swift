@@ -75,6 +75,9 @@ func runSelfTest() -> Bool {
     check("Gemini：缺 remainingFraction 視為用完", gemini?.headline?.name == "Gemini 3.8 Flash" && gemini?.headline?.remaining == 0)
     check("Gemini：非 Gemini 模型不影響狀態列", gemini?.headline?.name != "Claude Opus 5.5")
     // RetrieveUserQuotaSummary（形狀取自 2026-11-16 本機實測回應）
+    check("Gemini：本機服務每個埠 HTTPS 與 HTTP 都試（2.42 起只有 HTTP）", GeminiProvider.baseURLs([9, 8])
+          == ["https://127.0.0.1:8", "http://127.0.0.1:8", "https://127.0.0.1:9", "http://127.0.0.1:9"])
+
     let summary = GeminiProvider.parseSummary(json("""
     {"response":{"groups":[
      {"displayName":"Gemini Models","buckets":[

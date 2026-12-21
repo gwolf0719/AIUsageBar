@@ -32,3 +32,4 @@ macOS 狀態列工具，顯示 ChatGPT / Claude / Gemini 訂閱額度。說明�
 - 儀表板截圖用離屏 `NSHostingView` + `cacheDisplay`，不要用 `ImageRenderer`（AppKit 底層的按鈕、勾選框畫不出來）。
 - Antigravity 的 `GetUserStatus` 每個模型只給「目前卡住的那一格」（大多是 5 小時），看不到週額度；週額度要用 `RetrieveUserQuotaSummary`（群組 → buckets，`window` 為 `5h`／`weekly`）。舊版沒有這個介面時才退回逐模型的數字。
 - Antigravity 回應是 protobuf 轉 JSON：`remainingFraction` 為 0 時欄位會消失，有 `resetTime` 沒有比例要當成用完。
+- Antigravity 2.42 起本機服務只剩明文 HTTP（HTTPS 會被拒），而且只有一個埠認 CSRF 權杖、其餘回 401；所以每個埠 HTTPS、HTTP 都試（`GeminiProvider.baseURLs`），不要寫死協定或埠。
