@@ -274,22 +274,34 @@ struct ClaudeProvider: Provider, CredentialSource {
         ((try? JSONSerialization.jsonObject(with: Data(secret.utf8))) as? [String: Any])?["claudeAiOauth"] as? [String: Any]
     }
 
+    static let pacing = ClaudePacing()
+    static func limitedError(_ wait: TimeInterval) -> UsageError {
+        UsageError("Claude 查詢過於頻繁，約 \(max(1, Int((wait / 60).rounded(.up)))) 分鐘後再查")
+    }
+
     func fetch(_ credential: SavedCredential) async throws -> Snapshot {
         guard let oauth = Self.oauth(credential.secret),
               let token = oauth["accessToken"] as? String, !token.isEmpty else {
             throw UsageError("未登入", needsLogin: true)
         }
         if Self.expired(credential.secret) { throw UsageError("登入已過期", needsLogin: true) }
+        // 用量介面限流很嚴（429 的 Retry-After 是 0，沒有參考價值），所以自己節流：見 QueryPacer。
+        switch Self.pacing.hold(credential.key) {
+        case .cached(let snapshot)?: return snapshot
+        case .limited(let wait)?: throw Self.limitedError(wait)
+        case nil: break
+        }
         let (status, body) = try await http("https://api.anthropic.com/api/oauth/usage", headers: [
             "Authorization": "Bearer \(token)", "anthropic-beta": "oauth-2025-04-20",
         ])
         if status == 401 || status == 403 { throw UsageError("登入已失效", needsLogin: true) }
-        if status == 429 { throw UsageError("Claude 查詢過於頻繁，稍後自動重試") }
+        if status == 429 { throw Self.limitedError(Self.pacing.rateLimited(credential.key)) }
         guard status == 200, let body else { throw UsageError("Claude 回應 HTTP \(status)") }
         var snapshot = try Self.parse(body)
         snapshot.plan = Self.planName(oauth)
         snapshot.account = credential.email
         snapshot.accountKey = credential.key
+        Self.pacing.succeeded(credential.key, snapshot)
         return snapshot
     }
 
@@ -322,6 +334,35 @@ struct ClaudeProvider: Provider, CredentialSource {
         if tier.hasSuffix("max_5x") { return "Max 5x" }
         if tier.hasSuffix("max_20x") { return "Max 20x" }
         return (oauth["subscriptionType"] as? String)?.capitalized
+    }
+}
+
+/// 每個 Claude 帳號各自的查詢節流與上次成功的結果（只在記憶體，重啟就重來）。
+final class ClaudePacing: @unchecked Sendable {
+    enum Hold { case cached(Snapshot), limited(TimeInterval) }
+    private let lock = NSLock()
+    private var pacers: [String: QueryPacer] = [:]
+    private var last: [String: Snapshot] = [:]
+
+    /// 現在不該查的話，回傳該用的舊結果或還要等多久。
+    func hold(_ key: String, now: Date = Date()) -> Hold? {
+        lock.lock(); defer { lock.unlock() }
+        guard let pacer = pacers[key], pacer.wait(now: now) > 0 else { return nil }
+        if pacer.limitedCount == 0, let snapshot = last[key] { return .cached(snapshot) }
+        return pacer.limitedCount > 0 ? .limited(pacer.wait(now: now)) : nil
+    }
+    func succeeded(_ key: String, _ snapshot: Snapshot, now: Date = Date()) {
+        lock.lock(); defer { lock.unlock() }
+        pacers[key, default: QueryPacer()].succeeded(now: now); last[key] = snapshot
+    }
+    @discardableResult func rateLimited(_ key: String, now: Date = Date()) -> TimeInterval {
+        lock.lock(); defer { lock.unlock() }
+        pacers[key, default: QueryPacer()].rateLimited(now: now)
+        return pacers[key]!.wait(now: now)
+    }
+    func allowNow() {
+        lock.lock(); defer { lock.unlock() }
+        for key in pacers.keys { pacers[key]!.allowNow() }
     }
 }
 

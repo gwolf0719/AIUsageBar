@@ -168,7 +168,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         book = vault.loadBook()
         item.autosaveName = "AIUsageBar"
 
-        model.onRefresh = { [weak self] in self?.refresh() }
+        model.onRefresh = { [weak self] in ClaudeProvider.pacing.allowNow(); self?.refresh() }
         model.onOpenStore = { [weak self] in self?.openStore() }
         model.onLogin = { [weak self] provider in self?.login(provider) }
         model.onSwitch = { [weak self] provider, key in self?.confirmSwitch(provider, key) }

@@ -75,6 +75,32 @@ func runSelfTest() -> Bool {
     check("Gemini：缺 remainingFraction 視為用完", gemini?.headline?.name == "Gemini 3.8 Flash" && gemini?.headline?.remaining == 0)
     check("Gemini：非 Gemini 模型不影響狀態列", gemini?.headline?.name != "Claude Opus 5.5")
     // RetrieveUserQuotaSummary（形狀取自 2026-11-16 本機實測回應）
+    let p0 = Date(timeIntervalSince1970: 1_000_000)
+    var pacer = QueryPacer()
+    check("節流：沒查過可以馬上查", pacer.wait(now: p0) == 0)
+    pacer.succeeded(now: p0)
+    check("節流：成功後下一輪（5 分鐘）不查、再下一輪（10 分鐘）才查",
+          pacer.wait(now: p0.addingTimeInterval(300)) > 0 && pacer.wait(now: p0.addingTimeInterval(570)) == 0)
+    pacer.allowNow()
+    check("節流：手動更新可略過成功後的間隔", pacer.wait(now: p0) == 0)
+    pacer.rateLimited(now: p0); let first = pacer.wait(now: p0)
+    pacer.allowNow()
+    pacer.rateLimited(now: p0); let second = pacer.wait(now: p0)
+    for _ in 0..<10 { pacer.rateLimited(now: p0) }
+    check("節流：被限流後等待加倍、上限一小時、手動更新不能略過",
+          first == 570 && second == 1140 && pacer.wait(now: p0) == 3600)
+    pacer.succeeded(now: p0)
+    check("節流：成功後退避歸零", pacer.limitedCount == 0 && pacer.wait(now: p0) == 570)
+    let pacing = ClaudePacing(), sample = Snapshot(plan: nil, windows: [], fetchedAt: p0, account: nil, accountKey: "a")
+    pacing.succeeded("a", sample, now: p0)
+    var cachedHit = false, limitedHit = false
+    if case .cached? = pacing.hold("a", now: p0.addingTimeInterval(60)) { cachedHit = true }
+    pacing.rateLimited("b", now: p0)
+    if case .limited(let w)? = pacing.hold("b", now: p0.addingTimeInterval(60)) { limitedHit = w == 510 }
+    check("節流：間隔內回上次結果、限流中回等待時間、各帳號分開算",
+          cachedHit && limitedHit && pacing.hold("a", now: p0.addingTimeInterval(600)) == nil && pacing.hold("c", now: p0) == nil)
+    check("節流：限流訊息寫出大約幾分鐘", ClaudeProvider.limitedError(510).message == "Claude 查詢過於頻繁，約 9 分鐘後再查")
+
     check("Gemini：本機服務每個埠 HTTPS 與 HTTP 都試（2.42 起只有 HTTP）", GeminiProvider.baseURLs([9, 8])
           == ["https://127.0.0.1:8", "http://127.0.0.1:8", "https://127.0.0.1:9", "http://127.0.0.1:9"])
 

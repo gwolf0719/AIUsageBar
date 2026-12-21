@@ -62,7 +62,7 @@ xattr -dr com.apple.quarantine /Applications/AIUsageBar.app
 
 `~/Library/Application Support/AIUsageBar/`
 
-- `history.jsonl`：每 5 分鐘查一次，數值有變動才追加一行（provider、方案、各視窗已用百分比與重置時間）。
+- `history.jsonl`：每 5 分鐘查一次（Claude 約 10 分鐘一次；被限流時會自動拉長間隔，最長一小時），數值有變動才追加一行（provider、方案、各視窗已用百分比與重置時間）。
 - `last.json`：最近一次成功的結果，重啟或離線時先顯示這份。
 - `accounts/accounts.json`：各帳號（不含 token）最後的數字；`accounts/<家>-<雜湊>.json`：各帳號的登入副本。
 

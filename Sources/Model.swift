@@ -154,6 +154,24 @@ func http(_ url: String, method: String = "GET", headers: [String: String] = [:]
     return ((resp as? HTTPURLResponse)?.statusCode ?? 0, try? JSONSerialization.jsonObject(with: data))
 }
 
+/// 查詢節流：成功後至少隔 interval 才再查；被限流（HTTP 429）就加倍拉長等待，上限 cap，成功後歸零。
+struct QueryPacer {
+    var interval: TimeInterval = 570   // 輪詢每 5 分鐘一次（誤差 30 秒），等於每兩輪才真的查一次，約 10 分鐘。
+    var cap: TimeInterval = 3600
+    private(set) var notBefore = Date.distantPast
+    private(set) var limitedCount = 0
+
+    /// 還要等幾秒才能再查；0 表示現在可以查。
+    func wait(now: Date) -> TimeInterval { max(0, notBefore.timeIntervalSince(now)) }
+    mutating func succeeded(now: Date) { limitedCount = 0; notBefore = now.addingTimeInterval(interval) }
+    mutating func rateLimited(now: Date) {
+        limitedCount += 1
+        notBefore = now.addingTimeInterval(min(cap, interval * pow(2, Double(limitedCount - 1))))
+    }
+    /// 使用者手動按更新：略過成功後的間隔；被限流中的等待不能略過。
+    mutating func allowNow() { if limitedCount == 0 { notBefore = .distantPast } }
+}
+
 func readJSON(_ path: String) -> [String: Any]? {
     guard let data = FileManager.default.contents(atPath: (path as NSString).expandingTildeInPath) else { return nil }
     return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
