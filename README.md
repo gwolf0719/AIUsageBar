@@ -57,9 +57,9 @@ shasum -a 256 -c SHA256SUMS.txt
 ```
 
 會編譯（Apple Silicon + Intel 通用版）、跑自我測試、安裝到 `~/Applications/AIUsageBar.app` 並啟動。
-打包發布檔：`./release.sh 1.4.0` 產生 `build/AIUsageBar-1.4.0.dmg` 與 `.zip`。
+打包發布檔：`./release.sh 1.4.1` 產生 `build/AIUsageBar-1.4.1.dmg` 與 `.zip`。
 
-## 設定 / Settings / 設定（1.4.0）
+## 設定 / Settings / 設定（1.4.1）
 
 點選單列的 AIUsageBar，開啟第四個分頁「設定」。變更立即生效並保存在本機。
 
@@ -71,6 +71,7 @@ shasum -a 256 -c SHA256SUMS.txt
 | 選單列 | 至少保留一個服務。隱藏只改變顯示，工作台仍查詢所有服務。 |
 | Antigravity 通知 | 可停用或選擇低於 10%、20%、30% 時提醒，預設開啟並使用 20%。需 macOS 允許通知。選單列低額度樣式固定為低於 20%。 |
 | 背景自動回收 | 單獨啟用、更新或停用。排程固定每 5 分鐘檢查，與額度更新頻率無關。 |
+| Godot 無視窗測試 | 背景回收啟用並更新後可單獨開啟。預設關閉，停用主排程會暫停並保留偏好。 |
 | 重設偏好 | 確認後重設語言、更新頻率、選單列及提醒。保留帳號、記錄、登入啟動和背景回收設定。 |
 
 **English** — Open the menu bar app and choose **Settings → Language → English**. Under **General**, choose whether to open at login. If approval is needed, use **System Settings → Login Items** and allow AIUsageBar to run in the background. Under **Resources**, automatic cleanup runs every five minutes even after you quit. It can permanently remove eligible temporary environments and caches. Disable it before uninstalling.
@@ -139,19 +140,26 @@ OpenAI、Claude、Gemini 的名稱與標誌屬於各自的公司，本專案與�
 
 `--cleanup-scan` 只做唯讀盤點；`--cleanup-test` 使用唯一暫存 fixture 與模擬垃圾桶；`--render-cleanup-demo <prefix>` 只畫假資料畫面。所有常規額度解析自測及清理 fixture 都由建置腳本執行。
 
-## 資源管理與背景自動回收（1.4.0）
+## 資源管理與背景自動回收（1.4.1）
 
 [背景工具](tools/resource_guard.py)使用獨立的使用者 LaunchAgent，每五分鐘執行一次，選單列 App 關閉時也能運作。原有的手動清理與垃圾桶復原流程保持不變。可在「資源管理」查看執行時間、略過原因與最近回收紀錄。按「重新整理」只會讀取狀態。開關集中在「設定」分頁，已安裝舊版排程時按「更新」確認套用新腳本。移除 App 前請先在同頁停用排程。
 
-背景工具會在本機查核程序名稱、命令列、開啟檔案和相關環境變數。只針對符合標記的測試程序讀取對應 Codex 任務紀錄末段，以確認是否結束。紀錄保存在個人 Application Support，內含待複查的程序識別資訊與任務代號，請勿公開。
+背景工具會在本機查核程序名稱、命令列、開啟檔案和相關環境變數。只針對符合專用標記或已啟用的 Godot 測試規則的程序讀取對應 Codex 任務紀錄末段，以確認是否結束。紀錄保存在個人 Application Support，內含待複查的程序識別資訊與任務代號，請勿公開。
 
 | 功能 | 入口與條件 | 驗證 |
 |---|---|---|
 | 專用 QA 程序 | `reclaim_processes` 核對帳號、程序、啟動時間、`CODEX_THREAD_ID` 和本機任務結束事件。結束後靜置 30 分鐘，再經至少兩次取樣確認，僅發送 SIGTERM。 | `test_real_preview_exit_and_active_protection`、`test_android` |
+| Godot 無視窗測試 | [設定與狀態](Sources/ResourceGuard.swift) → `godot-on` / `godot-off` → `godot_job` 和 `godot_activity` 辨識失去父程序且閒置的測試。 | `test_godot_arguments`、`test_godot_opt_in_and_history`、`test_godot_real_orphan`（需安裝 Godot） |
 | 快取與環境 | `cycle` 在可用空間低於 10% 時檢查 Electron、npx 與 uv。 | `test_downloads`、`test_npx_only_known`、`test_uv_prune_fixture` |
 | 安裝和紀錄 | [安裝工具](tools/install_guard.py)複製腳本到使用者的 Application Support，註冊 `local.aiusagebar.guard`。選單列程式與背景工具可獨立啟停。 | `launchctl print`、`status.json` |
 
-專用程序在啟動時單獨傳入 `AIUSAGEBAR_QA=exclusive`。支援 Android SDK Apple Silicon 無視窗模擬器（`-avd` 名稱以 QA 或 Test 結尾、`-no-window -no-snapshot`、`ANDROID_AVD_HOME` 設為專用臨時目錄如 `/tmp/acorn-tablet-qa.XXXXXX`），以及 `python3 -m http.server 8767 --bind 127.0.0.1 --directory app/src/main/assets/game` 這種遊戲預覽（埠可換）。有接手、分享或保留需求請勿標記，設定 `AIUSAGEBAR_KEEP=1` 也會排除。抽樣可能漏掉兩次之間的短連線。任務仍應在 `finally` 或 `trap` 關閉自己的資源並查證退出。缺少任務結束證據時保留。
+Android 和遊戲預覽專用程序在啟動時單獨傳入 `AIUSAGEBAR_QA=exclusive`。支援 Android SDK Apple Silicon 無視窗模擬器（`-avd` 名稱以 QA 或 Test 結尾、`-no-window -no-snapshot`、`ANDROID_AVD_HOME` 設為專用臨時目錄如 `/tmp/acorn-tablet-qa.XXXXXX`），以及 `python3 -m http.server 8767 --bind 127.0.0.1 --directory app/src/main/assets/game` 這種遊戲預覽（埠可換）。有接手、分享或保留需求請勿標記，設定 `AIUSAGEBAR_KEEP=1` 也會排除。抽樣可能漏掉兩次之間的短連線。任務仍應在 `finally` 或 `trap` 關閉自己的資源並查證退出。缺少任務結束證據時保留。
+
+**Godot**　先在「設定」啟用或更新背景回收，再開啟「回收閒置的 Godot 無視窗測試」。新安裝與既有使用者升級時預設關閉。開啟後，符合下列條件的 Codex 測試無須額外標記。需要保留的工作請在啟動時設定 `AIUSAGEBAR_KEEP=1`。
+
+- 僅支援 `/Applications/Godot.app` 的 `--headless --fixed-fps N`，搭配 `--path` 或 `--main-pack`、`--script` 和 `--log-file`，可加 `--audio-driver Dummy`。腳本須為 tests 目錄直屬的 .gd，.log 位於同一目錄或其子目錄，兩者均為絕對路徑。保留編輯器、視窗遊戲、匯出及含其他參數的程序。
+- 須能確認任務已結束至少 30 分鐘、腳本及日誌至少 30 分鐘未變動。程序須由 PID 1 接管、休眠、無終端機和子程序，獨占日誌，且未偵測到網路、Unix socket 或管線。約隔 5 分鐘再比對 CPU 累積時間、日誌和程序身分，送出 SIGTERM 前再次核對。無法確認就保留，無強制終止或刪除 Godot 專案檔案的動作。
+- 「資源管理」與 `--guard-status` 顯示開關及待複查數量。回收紀錄表示已發出結束要求，程序仍可自行決定如何處理訊號。
 
 背景回收會永久移除符合條件的暫存資料，日後可能需要連線重建。Electron 下載 ZIP 至少 30 天無讀寫。npx 暫存環境需符合固定目錄格式且套件清單和鎖檔至少 60 天無讀寫，透過 `npm cache npx rm` 指定完整鍵值。支援 `~/.local/bin/npm` 11 與 `/opt/homebrew/bin/uv` 0.6.14。uv 快取樹至少 12 小時未變動、無可辨識的使用程序、互動式 shell 或開檔時，才離線執行 `uv cache prune`。[此版本](https://github.com/astral-sh/uv/blob/0.6.14/crates/uv-cache/src/lib.rs#L374-L485)會移除整批快取環境及未引用的封存，請勿把專案存進工具快取區。忙碌時半小時後重試，正常執行後同一類別一天最多一次。排除專案 .venv、對話、容器與資料庫。
 
@@ -162,6 +170,9 @@ OpenAI、Claude、Gemini 的名稱與標誌屬於各自的公司，本專案與�
 # 從原始碼管理排程，安裝後立即開始檢查
 /usr/bin/python3 -I -B tools/install_guard.py enable
 /usr/bin/python3 -I -B tools/install_guard.py status
+# 需要時單獨切換 Godot 測試回收
+/usr/bin/python3 -I -B tools/install_guard.py godot-on
+/usr/bin/python3 -I -B tools/install_guard.py godot-off
 # 如需停用
 /usr/bin/python3 -I -B tools/install_guard.py disable
 ```

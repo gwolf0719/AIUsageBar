@@ -22,6 +22,7 @@ ENV = {'HOME': str(HOME), 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin:' + str(HOME/'.
        'LC_ALL': 'C', 'UV_PYTHON_DOWNLOADS': 'never'}
 QEMU = HOME/'Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless'
 UID = os.getuid()
+GODOT = Path('/Applications/Godot.app/Contents/MacOS/Godot')
 
 
 def run(*cmd, timeout=15):
@@ -100,8 +101,75 @@ def closed_task(thread, started, now):
     return False
 
 
+def godot_job(args):
+    # Match bounded regression runners, never a general engine invocation.
+    options = {}
+    pos = 1
+    while pos < len(args):
+        arg = args[pos]
+        pos += 1
+        if arg in options:
+            return None
+        if arg == '--headless':
+            options[arg] = True
+        elif arg in ('--path', '--main-pack', '--script', '--log-file', '--fixed-fps', '--audio-driver'):
+            if pos == len(args) or not args[pos] or args[pos].startswith('-'):
+                return None
+            options[arg] = args[pos]
+            pos += 1
+        else:
+            return None
+    if (not options.get('--headless') or ('--path' in options) == ('--main-pack' in options)
+            or not re.fullmatch(r'[1-9]\d{0,2}', options.get('--fixed-fps', ''))
+            or options.get('--audio-driver', 'Dummy') != 'Dummy'):
+        return None
+    script = Path(options.get('--script', ''))
+    log = Path(options.get('--log-file', ''))
+    if (script.is_absolute() and script.suffix == '.gd' and script.parent.name == 'tests'
+            and log.is_absolute() and log.suffix == '.log' and script.parent in log.parents):
+        return script, log
+    return None
+
+
+def godot_activity(pid, args, now):
+    flag = DATA/'godot.enabled'
+    consent = flag.lstat()
+    if (not stat.S_ISREG(consent.st_mode) or consent.st_uid != UID or consent.st_size != 3 or consent.st_nlink != 1
+            or consent.st_mode & 0o077 or flag.read_bytes() != b'on\n'):
+        return None
+    buf = ctypes.create_string_buffer(4096)
+    if (ctypes.CDLL('/usr/lib/libproc.dylib').proc_pidpath(pid, buf, len(buf)) <= 0
+            or Path(os.fsdecode(buf.value)) != GODOT):
+        return None
+    script, log = godot_job(args)
+    files = run('/usr/sbin/lsof', '-nP', '-a', '-p', str(pid), '-Fftn').splitlines()
+    if ('n' + str(log) not in files or any(t in files for t in ('tIPv4', 'tIPv6', 'tunix', 'tPIPE', 'tFIFO'))):
+        return None
+    if set(run('/usr/sbin/lsof', '-nP', '-t', str(log)).split()) != {str(pid)}:
+        return None
+    if str(pid) in run('/bin/ps', '-ax', '-o', 'ppid=').split():
+        return None
+    parent, tty, cpu, state = run('/bin/ps', '-p', str(pid), '-o', 'ppid=,tdev=,time=,stat=').split()
+    if parent != '1' or tty != '??' or not state.startswith(('S', 'I')):
+        return None
+    for path in (script, log):
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or path.resolve() != path or info.st_uid != UID
+                or info.st_nlink != 1 or max(info.st_mtime, info.st_ctime) > now - 1800):
+            return None
+    latest = flag.lstat()
+    if latest.st_ino != consent.st_ino or latest.st_ctime_ns != consent.st_ctime_ns:
+        return None
+    # Rechecking after any CPU or log activity restarts the entire observation window.
+    return [cpu, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, consent.st_ctime_ns]
+
+
 def target(exe, args, env):
-    if env.get('AIUSAGEBAR_QA') != 'exclusive' or 'AIUSAGEBAR_KEEP' in env:
+    if 'AIUSAGEBAR_KEEP' in env:
+        return None
+    if exe.name.lower() == 'godot':
+        return 'godot-qa' if godot_job(args) else None
+    if env.get('AIUSAGEBAR_QA') != 'exclusive':
         return None
     if exe == QEMU and '-no-window' in args and '-no-snapshot' in args and '-avd' in args:
         name = args[args.index('-avd') + 1]
@@ -118,17 +186,24 @@ def target(exe, args, env):
 
 
 def identify(pid, exe, now):
-    meta = run('/bin/ps', '-p', str(pid), '-o', 'uid=,lstart=,comm=').split(None, 6)
+    command = ('/bin/ps', '-p', str(pid), '-o', 'uid=,lstart=,comm=')
+    meta = run(*command).split(None, 6)
     if int(meta[0]) != UID or Path(meta[6].strip()) != exe:
         return None
     started = time.mktime(time.strptime(' '.join(meta[1:6]), '%a %b %d %H:%M:%S %Y'))
-    if exe != QEMU and ' -m http.server ' not in run('/bin/ps', '-ww', '-p', str(pid), '-o', 'command='):
+    if exe != QEMU and exe.name.lower() != 'godot' and ' -m http.server ' not in run(
+            '/bin/ps', '-ww', '-p', str(pid), '-o', 'command='):
         return None
     args, env = arguments(pid)
     kind = target(exe, args, env)
     thread = env.get('CODEX_THREAD_ID', '')
     if not kind or not closed_task(thread, started, now):
         return None
+    if kind == 'godot-qa':
+        activity = godot_activity(pid, args, now)
+        if not activity or run(*command).split(None, 6) != meta or not closed_task(thread, started, now):
+            return None
+        return [kind, int(started), thread, activity]
     files = run('/usr/sbin/lsof', '-nP', '-p', str(pid), '-Fn')
     if kind == 'game-preview':
         if re.search(r'^n127\.0\.0\.1:\d+->', files, re.M) or '\nn127.0.0.1:' + args[3] + '\n' not in files:
@@ -155,7 +230,10 @@ def identify(pid, exe, now):
 def reclaim_processes(old, apply, now):
     pending, sent = {}, []
     for pid, exe in process_list().items():
-        if exe != QEMU and not exe.name.lower().startswith('python'):
+        if exe.name.lower() == 'godot':
+            if not (DATA/'godot.enabled').is_file():
+                continue
+        elif exe != QEMU and not exe.name.lower().startswith('python'):
             continue
         try:
             ident = identify(pid, exe, now)
@@ -163,7 +241,9 @@ def reclaim_processes(old, apply, now):
                 continue
             key = str(pid)
             last = old.get(key, {})
-            if last.get('identity') != ident or now - last.get('seen', 0) > 700:
+            if (not isinstance(last, dict) or last.get('identity') != ident
+                    or not 0 < last.get('since', 0) <= last.get('seen', 0) <= now
+                    or now - last['seen'] > 700):
                 last = {'identity': ident, 'since': now}
             last['seen'] = now
             pending[key] = last
@@ -171,7 +251,7 @@ def reclaim_processes(old, apply, now):
                 os.kill(pid, signal.SIGTERM)
                 sent.append([pid, ident[0]])
                 del pending[key]
-        except (OSError, ValueError, IndexError, KeyError, subprocess.SubprocessError):
+        except (OSError, ValueError, IndexError, KeyError, TypeError, subprocess.SubprocessError):
             continue
     return pending, sent
 

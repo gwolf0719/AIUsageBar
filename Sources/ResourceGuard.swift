@@ -15,6 +15,8 @@ struct GuardEvent: Decodable {
 
     var description: String {
         switch kind {
+        case "godot":
+            return L("已向 \(amount) 個 Godot 測試送出結束要求", "Godot tests asked to quit: \(amount)", "Godot テスト \(amount) 件に終了を要求")
         case "npx":
             return L("已回收 \(amount) 個 npx 環境", "npx environments removed: \(amount)", "npx 環境を \(amount) 件削除")
         case "electron":
@@ -32,6 +34,16 @@ struct GuardReport: Decodable {
     let enabled, running, failed, outdated: Bool
     let checked: Double?
     let pending: Int
+    let godot: Bool?
+    let godotPending: Int?
+
+    var godotStatus: String {
+        if enabled && outdated { return L("請更新背景工具", "Update the helper", "更新が必要です") }
+        if !enabled || godot != true { return L("已停用", "Off", "オフ") }
+        let count = godotPending ?? 0
+        return L("已啟用 · \(count) 個待複查", "On · \(count) pending review", "オン · 再確認待ち \(count) 件")
+    }
+
     let history: [GuardEvent]
     let results: [String: String]
     let due: [String: Double]
@@ -64,6 +76,7 @@ struct GuardReport: Decodable {
 
 enum GuardCommand: String {
     case status, enable, disable
+    case godotOn = "godot-on", godotOff = "godot-off"
     func run() throws -> GuardReport {
         guard let control = Bundle.main.url(forResource: "install_guard", withExtension: "py"),
               Bundle.main.url(forResource: "resource_guard", withExtension: "py") != nil else {
@@ -236,6 +249,16 @@ struct GuardSettings: View {
                        "有効にすると、アプリ終了後も 5 分ごとに確認します。"))
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
+            if let report = model.report, report.enabled && (!report.outdated || report.godot == true) {
+                Toggle(L("回收閒置的 Godot 無視窗測試", "Stop idle headless Godot tests", "アイドル状態の Godot ヘッドレステストを終了"),
+                       isOn: Binding(get: { report.godot == true },
+                                     set: { model.refresh($0 ? .godotOn : .godotOff) }))
+                    .toggleStyle(.switch).disabled(model.confirming || model.loading)
+                Text(L("Codex 任務結束滿 30 分鐘，兩次檢查都閒置才要求測試退出。保留編輯器、視窗遊戲和匯出作業。",
+                       "After a Codex task ends, two idle checks start after 30 minutes. Editors, windowed games and exports are kept.",
+                       "Codex タスク終了の 30 分後から 2 回の確認で使用がなければ終了を要求します。エディタ、ウィンドウ表示のゲーム、書き出しは対象外です。"))
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             if let message = model.message {
                 Text(message).fixedSize(horizontal: false, vertical: true)
             }
@@ -276,14 +299,16 @@ struct GuardPanel: View {
                     Text(message).fixedSize(horizontal: false, vertical: true)
                 }
                 Divider()
-                let pending = report?.pending ?? 0
-                row(L("任務專用測試程序", "Task-specific test processes", "タスク専用テストプロセス"),
+                let pending = max(0, (report?.pending ?? 0) - (report?.godotPending ?? 0))
+                row(L("模擬器與遊戲預覽", "Simulators and game previews", "シミュレータとゲームプレビュー"),
                     L("\(pending) 個待複查", "\(pending) pending review", "再確認待ち \(pending) 件"))
-                Text(L("只處理有專用標記的模擬器和遊戲預覽。任務結束 30 分鐘後再複查，保留共用裝置。",
-                       "Only tagged simulators and game previews are rechecked 30 minutes after a task ends. Shared devices are kept.",
-                       "専用の印があるシミュレータとゲームプレビューのみ、タスク終了の 30 分後に再確認します。共有デバイスは保持します。"))
+                Text(L("有專用標記的模擬器和遊戲預覽會在任務結束 30 分鐘後複查，保留共用裝置。",
+                       "Tagged simulators and game previews are rechecked 30 minutes after a task ends. Shared devices are kept.",
+                       "専用の印があるシミュレータとゲームプレビューは、タスク終了の 30 分後に再確認します。共有デバイスは保持します。"))
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 if let report {
+                    Divider()
+                    row(L("Godot 無視窗測試", "Headless Godot tests", "Godot ヘッドレステスト"), report.godotStatus)
                     Divider()
                     row(L("uv 快取環境", "uv cache", "uv キャッシュ環境"), report.result("uv", lowSpace: model.usage.lowSpace))
                     row(L("npx 環境 · 60 天", "npx environments · 60 days", "npx 環境 · 60 日"), report.result("npx", lowSpace: model.usage.lowSpace))

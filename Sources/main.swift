@@ -39,6 +39,7 @@ if args.contains("--guard-status") {
         let usage = HostUsage.read()
         print(L("記憶體壓力", "Memory pressure", "メモリプレッシャー") + " " + usage.displayPressure + " · " + L("磁碟可用", "Free disk", "空き容量") + " " + (usage.free.map(diskBytes) ?? "—"))
         print(L("背景回收", "Cleanup", "自動整理") + " " + report.state + " · " + L("待複查", "Pending", "再確認待ち") + " \(report.pending) · " + L("歷史", "History", "履歴") + " \(report.history.count)")
+        print("Godot · " + report.godotStatus)
         exit(0)
     } catch { print(L("無法讀取資源回收狀態", "Cleanup status unavailable", "自動整理の状態を取得できません")); exit(1) }
 } else if let i = args.firstIndex(of: "--render-guard-demo"), i+1 < args.count {
@@ -49,15 +50,15 @@ if args.contains("--guard-status") {
         guardModel.demo = true
         model.loginItem = LoginItem(status: .requiresApproval)
         guardModel.usage = HostUsage(pressure: "正常", swap: 400_000_000, free: 45_000_000_000, total: 1_000_000_000_000)
-        let demo = #"{"enabled":true,"running":false,"failed":false,"outdated":false,"pending":0,"history":[[1798509624,"npx",12],[1798509624,"electron",2]],"results":{"electron":"ok","npx":"ok","uv":"busy"},"due":{}}"#
+        let demo = #"{"enabled":true,"running":false,"failed":false,"outdated":false,"pending":1,"godot":true,"godotPending":1,"history":[[1798509624,"godot",1],[1798509624,"electron",2]],"results":{"electron":"ok","npx":"ok","uv":"busy"},"due":{}}"#
         guardModel.report = try! JSONDecoder().decode(GuardReport.self, from: Data(demo.utf8))
         renderDashboardPNG(model, dark: false, to: args[i+1] + "-light.png")
         renderDashboardPNG(model, dark: true, to: args[i+1] + "-dark.png")
-        guardModel.report = try! JSONDecoder().decode(GuardReport.self, from: Data(demo.replacingOccurrences(of: "true", with: "false").utf8))
         model.tab = "settings"
         renderDashboardPNG(model, dark: false, to: args[i+1] + "-settings.png")
         model.loginItem = LoginItem(status: .enabled)
         renderDashboardPNG(model, dark: true, to: args[i+1] + "-enabled.png")
+        guardModel.report = try! JSONDecoder().decode(GuardReport.self, from: Data(demo.replacingOccurrences(of: "true", with: "false").utf8))
         model.loginItem = LoginItem(status: .notFound)
         guardModel.confirming = true
         renderDashboardPNG(model, dark: false, to: args[i+1] + "-confirm.png")

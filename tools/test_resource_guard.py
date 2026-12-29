@@ -143,6 +143,127 @@ class TestGuard(unittest.TestCase):
                 child.terminate()
                 child.wait(3)
 
+    def test_godot_arguments(self):
+        args = ['godot', '--headless', '--fixed-fps', '60', '--main-pack', 'release/test.pck',
+                '--log-file', '/project/tests/result/test.log', '--script', '/project/tests/idle.gd']
+        self.assertEqual('godot-qa', g.target(Path('godot'), args, {}))
+        self.assertIsNone(g.target(g.GODOT, args, {'AIUSAGEBAR_KEEP': '1'}))
+        for variant in (args[:1]+args[2:], args+['--editor'], args+['--export-release', 'Linux'],
+                        args+['--windowed'], args+['--remote-debug', 'tcp://localhost'],
+                        args+['--', '--headless'], args+['--path','a'], args+['--script','b.gd'],
+                        args[:-1]+['/project/game/main.gd'], args[:7]+['/another/result.log']+args[8:],
+                        args[:-2], args[:-1]+['res://tests/task.gd']):
+            self.assertIsNone(g.target(g.GODOT, variant, {}), variant)
+
+    def test_godot_opt_in_and_history(self):
+        base = self.home/'guard'
+        base.mkdir(mode=0o700)
+        plist = self.home/'job.plist'
+        plist.write_bytes(control.config)
+        script = base/'resource_guard.py'
+        script.write_bytes(control.source.read_bytes())
+        with patch.multiple(control, base=base, script=script, plist=plist), \
+                patch.object(control, 'current', return_value='state = not running'):
+            self.assertFalse(control.summary()['godot'])
+            control.manage('godot-on')
+            self.assertTrue(control.godot_enabled())
+            with (base/'lock').open('r+') as lock:
+                g.fcntl.flock(lock, g.fcntl.LOCK_EX)
+                with self.assertRaises(BlockingIOError):
+                    control.manage('godot-off')
+            self.assertTrue(control.godot_enabled())
+            (base/'status.json').write_text(json.dumps(dict(history=[[10,[[1,'godot-qa'],[2,'game-preview']]]],
+                time=10,last={},pending={'9':{'identity':['godot-qa']}},disk={})))
+            info = control.summary()
+            self.assertEqual(info['history'], [[10,'godot',1],[10,'term',1]])
+            self.assertEqual(info['godotPending'], 1)
+            control.manage('godot-off')
+            self.assertFalse(control.godot_enabled())
+            flag = base/'godot.enabled'
+            flag.symlink_to(script)
+            self.assertFalse(control.summary()['godot'])
+            self.assertTrue(control.summary()['failed'])
+            flag.unlink()
+            script.write_bytes(b'old')
+            with self.assertRaises(ValueError):
+                control.manage('godot-on')
+
+    @unittest.skipUnless(g.GODOT.is_file(), 'Godot is not installed')
+    def test_godot_real_orphan(self):
+        # A bounded sleeper with a disposable user directory. Simulate time only.
+        root = self.home
+        tests = root/'tests'
+        tests.mkdir()
+        script, log = tests/'idle.gd', tests/'idle.log'
+        (root/'project.godot').write_text('config_version=5\n[application]\nconfig/name="AIUsageBar QA"\n')
+        script.write_text('extends SceneTree\nfunc _initialize():\n    print("ready")\n    OS.delay_msec(25000)\n    quit()\n')
+        env = dict(HOME=str(root), CFFIXED_USER_HOME=str(root), PATH='/usr/bin:/bin', CODEX_THREAD_ID=self.thread)
+        args = [str(g.GODOT), '--headless', '--fixed-fps', '60', '--path', str(root),
+                '--log-file', str(log), '--script', str(script)]
+        # The launcher exits, so the OS reparents only this test process to PID 1.
+        launch = ('import subprocess,sys; d=subprocess.DEVNULL; '
+                  'print(subprocess.Popen(sys.argv[1:],stdin=d,stdout=d,stderr=d,start_new_session=True).pid)')
+        pid = int(subprocess.check_output([sys.executable, '-I', '-c', launch]+args, env=env, cwd=root))
+        try:
+            for _ in range(80):
+                if log.exists() and 'ready' in log.read_text():
+                    break
+                time.sleep(.05)
+            self.assertTrue(log.exists())
+            exe = g.process_list()[pid]
+            with patch.object(g, 'DATA', root), patch.object(g, 'process_list', return_value={pid:exe}):
+                self.event('task_complete')
+                self.assertEqual(g.reclaim_processes({}, True, self.now), ({}, []))
+                marker = root/'godot.enabled'
+                control.write_file(marker, b'on\n')
+                self.event('task_started')
+                self.assertEqual(g.reclaim_processes({}, True, self.now), ({}, []))
+                self.event('task_complete')
+                self.assertIsNone(g.identify(pid, exe, time.time()))
+                first, sent = g.reclaim_processes({}, True, self.now)
+                self.assertIn(str(pid), first)
+                self.assertEqual(sent, [])
+                with log.open('rb'):
+                    self.assertIsNone(g.identify(pid, exe, self.now+300))
+                with patch.object(g, 'run', return_value='n' + str(log) + '\ntFIFO\n') as listing:
+                    self.assertIsNone(g.godot_activity(pid, args, self.now+300))
+                    listing.assert_called_once_with('/usr/sbin/lsof', '-nP', '-a', '-p', str(pid), '-Fftn')
+                marker.unlink()
+                self.assertEqual(g.reclaim_processes(first, True, self.now+300), ({}, []))
+                control.write_file(marker, b'on\n')
+                first, _ = g.reclaim_processes({}, True, self.now)
+                log.write_text('progress')
+                changed, sent = g.reclaim_processes(first, True, self.now+300)
+                self.assertEqual(sent, [])
+                self.assertEqual(changed[str(pid)]['since'], self.now+300)
+                self.event('task_started')
+                self.assertEqual(g.reclaim_processes(changed, True, self.now+600), ({}, []))
+                self.event('task_complete')
+                pending, _ = g.reclaim_processes({}, True, self.now+900)
+                run = g.run
+                def resume_during_check(*cmd):
+                    output = run(*cmd)
+                    if '-t' in cmd and cmd[0] == '/usr/sbin/lsof':
+                        self.event('task_started')
+                    return output
+                with patch.object(g, 'run', side_effect=resume_during_check):
+                    self.assertIsNone(g.identify(pid, exe, self.now+1200))
+                self.event('task_complete')
+                with patch.object(g.time, 'time', return_value=self.now+1200):
+                    _, sent = g.reclaim_processes(pending, True, self.now+1200)
+                self.assertEqual(sent, [[pid,'godot-qa']])
+            for _ in range(50):
+                if pid not in g.process_list():
+                    break
+                time.sleep(.05)
+            self.assertNotIn(pid, g.process_list())
+        finally:
+            try:
+                if g.arguments(pid)[0] == args:
+                    os.kill(pid, g.signal.SIGTERM)
+            except (OSError, ProcessLookupError):
+                pass
+
     def test_android(self):
         args = ['emulator', '-avd', 'AcornTabletQA', '-port', '5586', '-no-window', '-no-snapshot']
         env = {'AIUSAGEBAR_QA':'exclusive','ANDROID_AVD_HOME':'/tmp/acorn-tablet-qa.abc123'}
