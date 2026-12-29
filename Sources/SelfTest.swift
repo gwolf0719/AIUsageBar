@@ -10,6 +10,107 @@ func runSelfTest() -> Bool {
     func json(_ s: String) -> Any { try! JSONSerialization.jsonObject(with: Data(s.utf8)) }
     let now = Date(timeIntervalSince1970: 1_800_000_000)
 
+    // 使用替身驗證登入項目，測試不可變動 macOS 的登入設定。
+    var state: LoginItem.Status = .notRegistered
+    var writes = 0
+    func changeLogin(_ on: Bool) {
+        writes += 1
+        state = on ? .requiresApproval : .notRegistered
+    }
+    let pending = LoginItem.set(true, read: { state }, change: changeLogin)
+    check("登入：登記成功但待允許時提供指引", !pending.matches(true) && pending.hint != nil && pending.label == "待允許")
+    _ = LoginItem.set(true, read: { state }, change: changeLogin)
+    check("登入：待允許不重複登記", writes == 1)
+    state = .enabled
+    check("登入：已開啟不重複登記", LoginItem.set(true, read: { state }, change: changeLogin).matches(true) && writes == 1)
+    check("登入：取消後重讀系統狀態", LoginItem.set(false, read: { state }, change: changeLogin).matches(false) && writes == 2)
+    check("登入：關閉可重複操作", LoginItem.set(false, read: { state }, change: changeLogin).matches(false) && writes == 2)
+    let denied = LoginItem.set(true, read: { state }) { _ in throw CocoaError(.fileWriteNoPermission) }
+    check("登入：錯誤保留原狀並顯示提示", denied.matches(false) && denied.hint != nil)
+    let ignored = LoginItem.set(true, read: { state }) { _ in }
+    check("登入：系統未套用不得回報成功", !ignored.matches(true) && ignored.hint != nil)
+    check("登入：未獲允許時開啟回傳 2", pending.exitCode(for: true) == 2)
+    let uncancelled = LoginItem.set(false, read: { .requiresApproval }) { _ in }
+    let cancelError = LoginItem.set(false, read: { .requiresApproval }) { _ in throw CocoaError(.fileWriteNoPermission) }
+    check("登入：取消未套用或拋錯，不引導允許啟動", [uncancelled, cancelError].allSatisfy {
+        $0.exitCode(for: false) == 1 && $0.hint?.contains("移除") == true
+    })
+    state = .requiresApproval
+    let cancelled = LoginItem.set(false, read: { state }, change: changeLogin)
+    check("登入：待允許能取消登記", cancelled.exitCode(for: false) == 0 && cancelled.hint == nil && writes == 3)
+    let missing = LoginItem(status: .notFound)
+    check("登入：找不到程式另行提示", !missing.matches(false) && missing.hint != nil)
+
+    // 只操作拋棄式 suite。驗證從設定模型套用後重新載入，並保留實際登入與背景項目。
+    let suite = "local.aiusagebar.tests.\(UUID().uuidString)"
+    if let defaults = UserDefaults(suiteName: suite) {
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let initial = Preferences.load(defaults)
+        check("設定：預設跟隨系統、5 分鐘、20% 提醒", initial == Preferences())
+        check("設定：比對系統偏好順序與後備語言", AppLanguage.system.resolve(["de-DE","ja-JP","en-US"]) == .ja
+              && AppLanguage.system.resolve(["zh-TW"]) == .zh && AppLanguage.system.resolve(["fr-FR"]) == .en)
+        var changed = initial
+        changed.language = .ja
+        changed.threshold = 10
+        changed.minutes = 15
+        check("設定：低額度邊界與停用", changed.warn(9.9) && !changed.warn(10))
+        changed.alerts = false
+        for p in allProviders { changed.show(p.id, visible: false) }
+        check("設定：保留最後一欄並停用提醒", changed.menuProviders.count == 1 && !changed.warn(0))
+        changed.save(defaults)
+        check("設定：所有偏好可跨啟動還原", Preferences.load(defaults) == changed)
+        defaults.set(0, forKey: "refreshMinutes")
+        defaults.set(-1, forKey: "agyThreshold")
+        defaults.set(allProviders.map(\.id), forKey: "menuHidden")
+        defaults.set("unknown", forKey: "interfaceLanguage")
+        let fixed = Preferences.load(defaults)
+        check("設定：舊值或損壞資料有安全預設", fixed.minutes == 5 && fixed.threshold == 20 && fixed.hidden.isEmpty && fixed.language == .system)
+        MainActor.assumeIsolated {
+            let m = DashboardModel(defaults: defaults)
+            let login = m.loginItem.status
+            var applied = 0
+            m.onPreferences = { _ in applied += 1 }
+            m.preferences = changed
+            let m2 = DashboardModel(defaults: defaults)
+            check("設定：變更即套用並由新工作台讀回", m2.preferences == changed && applied == 1)
+            m.preferences = Preferences()
+            check("設定：重設不改登入項目和排程", m.loginItem.status == login && m.guardModel.report == nil
+                  && Preferences.load(defaults) == initial && applied == 2)
+        }
+    } else { check("設定：隔離偏好可建立", false) }
+    let span = UsageWindow(name: "每週", usedPercent: 50, resetsAt: nil, group: "Gemini")
+    let dedup = quotaWarningKey("sample@example.com", span.stableTitle)
+    for (lang, expected, today) in [(AppLanguage.en, "Gemini Weekly", "Today"), (.ja, "Gemini 週次", "今日"), (.zh, "Gemini 每週", "今天")] {
+        AppLanguage.testLanguage = lang
+        check("多語：\(lang) 視窗、時間與通知鍵", span.title == expected && resetMoment(now, now: now).hasPrefix(today)
+              && quotaWarningKey("sample@example.com", span.stableTitle) == dedup
+              && localMessage("test@example.com") == "test@example.com")
+    }
+    AppLanguage.testLanguage = .zh
+
+    func notice(_ used: Double, _ reset: Date?, _ previous: [String: String], _ account: String = "a") -> QuotaNotice {
+        let window = UsageWindow(name: "每週", usedPercent: used, resetsAt: reset)
+        let snap = Snapshot(windows: [window], fetchedAt: now, accountKey: "a")
+        return QuotaNotice(snapshot: snap, account: account, preferences: Preferences(), previous: previous, now: now)
+    }
+    let start = now.addingTimeInterval(-300)
+    check("通知：取消、同帳號或逾時登入後恢復", QuotaNotice.canNotify(fetched: now, loginStarted: start, pending: true, now: now)
+          && !QuotaNotice.canNotify(fetched: now, loginStarted: now, pending: true, now: now))
+    check("通知：切換後只接受新資料", QuotaNotice.canNotify(fetched: now, loginStarted: start, pending: false, now: now)
+          && !QuotaNotice.canNotify(fetched: start.addingTimeInterval(-1), loginStarted: start, pending: false, now: now))
+    let low = notice(90, nil, [:])
+    let full = notice(0, nil, low.pending)
+    check("通知：無重置時間，回滿再下降才重發", low.pending.count == 1 && notice(95, nil, low.pending).pending.isEmpty
+          && full.sent.isEmpty && notice(90, nil, full.sent).pending.count == 1)
+    let future = now.addingTimeInterval(3600)
+    let sent = notice(90, future, [:]).pending
+    check("通知：固定週期只提醒一次", sent.count == 1 && notice(92, future, sent).pending.isEmpty
+          && notice(90, future.addingTimeInterval(10), sent).pending.count == 1)
+    check("通知：帳號不符或過期都保留靜默", notice(90, future, [:], "b").pending.isEmpty && notice(90, now, [:]).pending.isEmpty)
+    AppLanguage.testLanguage = .en
+    check("登入：錯誤隨切換語言更新", cancelError.hint?.contains("Remove AIUsageBar") == true)
+    AppLanguage.testLanguage = .zh
+
     // 倒數格式
     check("倒數：天", countdown(now.addingTimeInterval(6 * 86400 + 23 * 3600 + 59), now: now) == "6d23h")
     check("倒數：小時", countdown(now.addingTimeInterval(2 * 3600 + 10 * 60), now: now) == "2h10m")
@@ -301,6 +402,16 @@ func runAccountsTest() -> Bool {
     vault.save("codex", codex.readActive()!)
     try? writePrivateFile(Data(authB.utf8), to: codex.authPath)
     let keyB = codex.readActive()!.key
+    do {
+        let blocked = AccountVault(dir: tmp.appendingPathComponent("backup-test"))
+        try FileManager.default.copyItem(at: vault.dir, to: blocked.dir)
+        try FileManager.default.createDirectory(at: blocked.dir.appendingPathComponent("backup-codex-auth.json"), withIntermediateDirectories: false)
+        var refused = false
+        do { try switchAccount(codex, provider: "codex", to: keyA, vault: blocked) }
+        catch { refused = true }
+        check("Codex：備份失敗保留原登入", refused && read(codex.authPath) == authB)
+        try writePrivateFile(Data(authB.utf8), to: codex.authPath)
+    } catch { check("無法建立備份失敗案例", false) }
     do {
         try switchAccount(codex, provider: "codex", to: keyA, vault: vault)
         check("Codex：切到 A", read(codex.authPath) == authA)

@@ -1,5 +1,4 @@
 import AppKit
-import ServiceManagement
 import SwiftUI
 
 // 點狀態列彈出的儀表板（取代原本的文字選單）。
@@ -11,7 +10,22 @@ final class DashboardModel: ObservableObject {
     @Published var refreshing = false
     @Published var lastRefresh: Date?
     @Published var now = Date()
-    @Published var launchAtLogin = SMAppService.mainApp.status == .enabled
+    private let defaults: UserDefaults
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        self.preferences = Preferences.load(defaults)
+    }
+    @Published var preferences: Preferences {
+        didSet {
+            guard oldValue != preferences else { return }
+            preferences.save(defaults)
+            onPreferences(oldValue)
+        }
+    }
+    var onPreferences: (Preferences) -> Void = { _ in }
+    @Published var loginItem = LoginItem.current
+    @Published var changingLogin = false
+    @Published var confirmingReset = false
     @Published var book = AccountBook()
     @Published var expandedAccounts: Set<String> = []
     @Published var tab = "usage"
@@ -27,8 +41,17 @@ final class DashboardModel: ObservableObject {
     var onOpenStore: () -> Void = {}
 
     func setLaunchAtLogin(_ on: Bool) {
-        setLoginItem(on)
-        launchAtLogin = SMAppService.mainApp.status == .enabled
+        guard !changingLogin else { return }
+        changingLogin = true
+        Task {
+            loginItem = await Task.detached { LoginItem.set(on) }.value
+            changingLogin = false
+        }
+    }
+
+    func reloadLoginItem() {
+        guard !changingLogin else { return }
+        loginItem = .current
     }
 }
 
@@ -97,13 +120,13 @@ struct BrandIcon: View {
 private extension QuotaHealth {
     var title: String {
         switch self {
-        case .ample: return "充足"
-        case .watch: return "偏低"
-        case .critical: return "快用完"
-        case .exhausted: return "已用完"
-        case .stale: return "待更新"
-        case .login: return "需登入"
-        case .unknown: return "待確認"
+        case .ample: return L("充足", "Good", "十分")
+        case .watch: return L("偏低", "Low", "少なめ")
+        case .critical: return L("快用完", "Very low", "残りわずか")
+        case .exhausted: return L("已用完", "Used up", "残量なし")
+        case .stale: return L("待更新", "Stale", "要更新")
+        case .login: return L("需登入", "Sign in", "要ログイン")
+        case .unknown: return L("待確認", "Unknown", "未確認")
         }
     }
 
@@ -130,14 +153,14 @@ private extension QuotaHealth {
 
 private func shortDate(_ date: Date) -> String {
     let f = DateFormatter()
-    f.locale = Locale(identifier: "zh_TW")
+    f.locale = AppLanguage.current.locale
     f.dateFormat = "M/d HH:mm"
     return f.string(from: date)
 }
 
 private func shortTime(_ date: Date) -> String {
     let f = DateFormatter()
-    f.locale = Locale(identifier: "zh_TW")
+    f.locale = AppLanguage.current.locale
     f.dateFormat = "HH:mm"
     return f.string(from: date)
 }
@@ -156,12 +179,15 @@ struct DashboardView: View {
             Rectangle().fill(Theme.hairline).frame(height: 1)
             footer
         }
+        .environment(\.locale, AppLanguage.current.locale)
+        .id(model.preferences.language)
         .frame(width: 420)
         .background(Theme.surface)
     }
 
     @ViewBuilder private var content: some View {
-        if model.tab == "guard" { GuardPanel(model: model.guardModel) }
+        if model.tab == "guard" { GuardPanel(model: model.guardModel, openSettings: { model.tab = "settings" }) }
+        else if model.tab == "settings" { SettingsPanel(model: model) }
         else if model.tab == "disk" { DiskCleanupPanel(model: model.diskCleanup) }
         else { cards }
     }
@@ -185,14 +211,14 @@ struct DashboardView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("AI 工作台")
+                    Text(model.tab == "settings" ? L("設定", "Settings", "設定") : L("AI 工作台", "AI dashboard", "AI ダッシュボード"))
                         .font(.system(size: 19, weight: .bold, design: .rounded))
                         .tracking(0.15)
-                    Text(model.tab == "usage" ? updatedText : "本機資源 · 資料留在這台 Mac").font(.system(size: 11)).foregroundStyle(.secondary)
+                    Text(model.tab == "usage" ? updatedText : L("本機資源 · 資料留在這台 Mac", "Local data stays on this Mac", "データはこの Mac に保存されます")).font(.system(size: 11)).foregroundStyle(.secondary)
                 }
                 Spacer()
                 if model.tab == "guard" {
-                    Button("重新整理", systemImage: "arrow.clockwise") { model.guardModel.refresh() }
+                    Button(L("重新整理", "Refresh", "再読み込み"), systemImage: "arrow.clockwise") { model.guardModel.refresh() }
                         .controlSize(.small).keyboardShortcut("r")
                 } else if model.tab == "usage" {
                 Button(action: model.onRefresh) {
@@ -202,24 +228,29 @@ struct DashboardView: View {
                         } else {
                             Image(systemName: "arrow.clockwise").font(.system(size: 12, weight: .semibold))
                         }
-                        Text(model.refreshing ? "更新中" : "更新").font(.system(size: 12, weight: .semibold))
+                        Text(model.refreshing ? L("更新中", "Updating", "更新中") : L("更新", "Refresh", "更新")).font(.system(size: 12, weight: .semibold))
                     }
                     .padding(.horizontal, 11).padding(.vertical, 7)
                     .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.07)))
                 }
                 .buttonStyle(.plain)
                 .keyboardShortcut("r")
-                .help("立即更新（⌘R）")
+                .help(L("立即更新（⌘R）", "Refresh now (⌘R)", "今すぐ更新（⌘R）"))
                 .disabled(model.refreshing)
-                .accessibilityLabel("立即更新用量")
+                .accessibilityLabel(L("立即更新用量", "Refresh usage", "使用量を更新"))
                 }
             }
-            Picker("工作台", selection: $model.tab) {
-                Text("AI 額度").tag("usage")
-                Text("資源管理").tag("guard")
-                Text("磁碟清理").tag("disk")
+            Picker(L("工作台", "Dashboard", "ダッシュボード"), selection: $model.tab) {
+                Text(L("AI 額度", "Usage", "使用量")).tag("usage")
+                Text(L("資源管理", "Resources", "リソース")).tag("guard")
+                Text(L("磁碟清理", "Cleanup", "ディスク整理")).tag("disk")
+                Text(L("設定", "Settings", "設定")).tag("settings")
             }.pickerStyle(.segmented).labelsHidden()
-                .onChange(of: model.tab) { _, _ in model.guardModel.confirming = false }
+                .onChange(of: model.tab) { _, tab in
+                    model.confirmingReset = false
+                    model.guardModel.confirming = false
+                    if tab == "settings" { model.reloadLoginItem() }
+                 }
             if model.tab == "usage" { summary }
         }
         .padding(.horizontal, 16)
@@ -254,14 +285,14 @@ struct DashboardView: View {
             Rectangle().fill(Theme.hairline).frame(height: 1)
             HStack(spacing: 5) {
                 Image(systemName: "clock.arrow.circlepath").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
-                Text("下一次重置").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                Text(L("下一次重置", "Next reset", "次のリセット")).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                 if let next = nextReset {
                     Text(next.0).font(.system(size: 11, weight: .semibold)).lineLimit(1).truncationMode(.tail)
                     Spacer(minLength: 3)
                     Text(resetMoment(next.1, now: model.now)).font(.system(size: 11.5, weight: .semibold)).monospacedDigit()
                 } else {
                     Spacer()
-                    Text("尚無可確認時間").font(.system(size: 11)).foregroundStyle(.secondary)
+                    Text(L("尚無可確認時間", "No reset scheduled", "時刻未定")).font(.system(size: 11)).foregroundStyle(.secondary)
                 }
             }
         }
@@ -271,19 +302,17 @@ struct DashboardView: View {
     }
 
     private var updatedText: String {
-        if model.refreshing { return "正在核對官方額度…" }
-        guard let last = model.lastRefresh else { return "尚未更新" }
-        return "上次刷新 \(shortTime(last)) · 每 5 分鐘更新"
+        if model.refreshing { return L("正在核對官方額度…", "Checking usage…", "使用量を確認中…") }
+        guard let last = model.lastRefresh else { return L("尚未更新", "Not updated yet", "未更新") }
+        let n = model.preferences.minutes
+        return L("上次更新 \(shortTime(last)) · 每 \(n) 分鐘", "Updated \(shortTime(last)) · Every \(n) min", "更新 \(shortTime(last)) · \(n) 分ごと")
     }
 
     private var footer: some View {
-        HStack(spacing: 12) {
-            Toggle("開機啟動", isOn: Binding(get: { model.launchAtLogin }, set: { model.setLaunchAtLogin($0) }))
-                .toggleStyle(.checkbox)
-                .help("登入 macOS 時自動啟動 AIUsageBar")
+        HStack(spacing: 14) {
+            FooterButton(title: L("用量紀錄", "Usage logs", "使用履歴"), systemImage: "folder", action: model.onOpenStore)
             Spacer()
-            FooterButton(title: "用量紀錄", systemImage: "folder", action: model.onOpenStore)
-            FooterButton(title: "結束", systemImage: "power") { NSApp.terminate(nil) }
+            FooterButton(title: L("結束", "Quit", "終了"), systemImage: "power") { NSApp.terminate(nil) }
                 .keyboardShortcut("q")
         }
         .font(.system(size: 11.5))
@@ -306,13 +335,16 @@ private struct QuickQuotaChip: View {
             HStack(alignment: .firstTextBaseline, spacing: 4) {
                 Text(remaining.map(percentText) ?? "—")
                     .font(.system(size: 19, weight: .bold, design: .rounded)).monospacedDigit()
-                    .foregroundStyle(health.color).lineLimit(1)
-                Text(health.title).font(.system(size: 10.5, weight: .medium)).foregroundStyle(.secondary).lineLimit(1)
+                    .foregroundStyle(health.color).lineLimit(1).layoutPriority(1)
+                Text(health.title).font(.system(size: 10.5, weight: .medium)).foregroundStyle(.secondary)
+                    .lineLimit(1).minimumScaleFactor(0.9)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
-        .help("目前帳號最緊的額度視窗；不同服務的百分比不相加")
+        .help(L("顯示目前帳號剩餘比例最低的額度，各服務分開計算。",
+                "Shows the lowest remaining quota for the current account. Each service is measured separately.",
+                "現在のアカウントで残りの割合が最も低い利用枠をサービスごとに表示します。"))
     }
 }
 
@@ -362,8 +394,10 @@ struct ProviderCard: View {
     private var brand: Color { Theme.brand(provider.id) }
     private var health: QuotaHealth { .assess(state, now: now) }
     private var name: String { provider.title.components(separatedBy: "（").first ?? provider.title }
-    private var source: String {
-        provider.title.components(separatedBy: "（").dropFirst().first?.replacingOccurrences(of: "）", with: "") ?? ""
+    private var accountLabel: String {
+        if let account = state.snapshot?.account { return localMessage(account) }
+        if isAgy { return L("agy 官方用量", "Official agy usage", "agy 公式の使用量") }
+        return provider.title.components(separatedBy: "（").dropFirst().first?.replacingOccurrences(of: "）", with: "") ?? ""
     }
 
     var body: some View {
@@ -372,16 +406,19 @@ struct ProviderCard: View {
             if let snapshot = state.snapshot, !snapshot.windows.isEmpty {
                 QuotaGrid(windows: snapshot.windows, now: now, stale: !health.isFresh)
             } else if !state.needsLogin {
-                Text(state.error == nil ? "正在確認額度…" : "目前沒有可顯示的額度")
+                Text(state.error == nil ? L("正在確認額度…", "Checking quota…", "利用枠を確認中…")
+                     : L("目前沒有可顯示的額度", "No quota data available", "表示できる利用枠がありません"))
                     .font(.system(size: 12)).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.vertical, 6)
             }
-            if let error = state.error { notice(error) }
-            else if state.needsLogin { notice("請登入帳號後查詢") }
+            if let error = state.error { notice(localMessage(error)) }
+            else if state.needsLogin { notice(L("請登入帳號後查詢", "Sign in to check your quota.", "ログインして利用枠を確認してください。")) }
             if !others.isEmpty { otherAccounts }
             if isAgy && !others.isEmpty {
-                Text("其他帳號為上次實測，不自動切換。")
+                Text(L("其他帳號為上次實測，不自動切換。",
+                       "Other accounts show the last reading. Switching is manual.",
+                       "他のアカウントは前回の取得値です。切り替えは手動です。"))
                     .font(.system(size: 10.5)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -406,38 +443,50 @@ struct ProviderCard: View {
                             .lineLimit(1)
                     }
                 }
-                Text(state.snapshot?.account ?? source)
+                Text(accountLabel)
                     .font(.system(size: 11)).foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle)
-                    .help(state.snapshot?.account ?? source)
+                    .help(accountLabel)
             }
             Spacer(minLength: 4)
             VStack(alignment: .trailing, spacing: 2) {
                 HealthBadge(health: health)
                 if let snapshot = state.snapshot {
-                    Text(health.isFresh ? shortTime(snapshot.fetchedAt) : shortDate(snapshot.fetchedAt))
+                    let time = shortDate(snapshot.fetchedAt)
+                    Text(health.isFresh ? shortTime(snapshot.fetchedAt) : time)
                         .font(.system(size: 9.5)).foregroundStyle(.secondary)
                         .monospacedDigit()
-                        .help("資料時間：" + shortDate(snapshot.fetchedAt) + (health.isFresh ? "" : "（非即時）"))
+                        .fixedSize()
+                        .help(L("資料時間 \(time)", "Checked \(time)", "取得日時 \(time)")
+                              + (health.isFresh ? "" : L("（非即時）", " (stale)", "（過去の値）")))
                 }
             }
             accountMenu
         }
     }
 
+    private var loginLabel: String {
+        if isAgy { return L("手動登入／切換…", "Sign in or switch manually…", "手動でログイン・切り替え…") }
+        if switchable { return L("登入其他帳號…", "Sign in to another account…", "別のアカウントでログイン…") }
+        return L("登入…", "Sign in…", "ログイン…")
+    }
+
     private var accountMenu: some View {
         Menu {
-            Button(isAgy ? "手動登入／切換…" : switchable ? "登入其他帳號…" : "登入…", action: onLogin)
+            Button(loginLabel, action: onLogin)
             if (switchable || isAgy) && !others.isEmpty {
                 Divider()
                 ForEach(others, id: \.key) { r in
-                    if r.hasCredential || isAgy { Button("切換到 \(r.email)") { onSwitch(r.key) } }
+                    if r.hasCredential || isAgy {
+                        let account = localMessage(r.email)
+                        Button(L("切換到 \(account)", "Switch to \(account)", "\(account) に切り替え")) { onSwitch(r.key) }
+                    }
                 }
             }
             if !others.isEmpty {
                 Divider()
-                Menu("移除帳號") {
-                    ForEach(others, id: \.key) { r in Button(r.email) { onRemove(r.key) } }
+                Menu(L("移除帳號", "Remove account", "アカウントを削除")) {
+                    ForEach(others, id: \.key) { r in Button(localMessage(r.email)) { onRemove(r.key) } }
                 }
             }
         } label: {
@@ -448,18 +497,18 @@ struct ProviderCard: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help("帳號管理：登入、切換、移除")
-        .accessibilityLabel("\(name) 帳號管理")
+        .help(L("帳號管理：登入、切換、移除", "Sign in, switch or remove accounts", "ログイン、アカウントの切り替え・削除"))
+        .accessibilityLabel(L("\(name) 帳號管理", "Manage \(name) accounts", "\(name) のアカウント管理"))
     }
 
     private var otherAccounts: some View {
         VStack(alignment: .leading, spacing: 6) {
             Rectangle().fill(Theme.hairline).frame(height: 1)
             HStack {
-                Text("其他帳號").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+                Text(L("其他帳號", "Other accounts", "他のアカウント")).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
                 Text("\(others.count)").font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary)
                 Spacer()
-                Text("點開看各額度").font(.system(size: 10)).foregroundStyle(.secondary)
+                Text(L("點開看各額度", "Expand to view quotas", "開いて利用枠を確認")).font(.system(size: 10)).foregroundStyle(.secondary)
             }
             ForEach(others, id: \.key) { r in
                 let k = provider.id + "|" + r.key
@@ -482,12 +531,12 @@ struct ProviderCard: View {
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 3)
             if state.needsLogin {
-                Button("登入", action: onLogin)
+                Button(L("登入", "Sign in", "ログイン"), action: onLogin)
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(brand)
                     .padding(.horizontal, 10).padding(.vertical, 6)
                     .background(RoundedRectangle(cornerRadius: 7).fill(brand.opacity(0.14)))
-                    .buttonStyle(.plain)
+                    .buttonStyle(.plain).fixedSize()
             }
         }
         .padding(9)
@@ -544,7 +593,7 @@ struct QuotaTile: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(window.name).font(.system(size: 11.5, weight: .semibold))
+                Text(localQuotaName(window.name)).font(.system(size: 11.5, weight: .semibold))
                     .lineLimit(1).minimumScaleFactor(0.85)
                 Spacer(minLength: 3)
                 if inactive {
@@ -552,30 +601,34 @@ struct QuotaTile: View {
                 } else {
                     Text(percentText(window.remaining))
                         .font(.system(size: 20, weight: .bold, design: .rounded))
-                        .monospacedDigit().foregroundStyle(color).lineLimit(1)
+                        .monospacedDigit().foregroundStyle(color).lineLimit(1).fixedSize()
                 }
             }
             UsageBar(fraction: inactive ? 0 : window.remaining / 100, color: color)
             HStack(spacing: 4) {
                 if inactive {
-                    Text("官方暫不適用")
+                    Text(L("官方暫不適用", "Currently unavailable", "現在は対象外"))
                 } else if let reset = window.resetsAt {
                     if reset > now {
                         Image(systemName: "clock").font(.system(size: 9))
                         Text(resetMoment(reset, now: now))
-                            .fontWeight(.medium).monospacedDigit()
+                            .fontWeight(.medium).monospacedDigit().lineLimit(1).layoutPriority(1)
                         Spacer(minLength: 1)
-                        Text(countdown(reset, now: now) + " 後")
-                            .monospacedDigit()
+                        if reset.timeIntervalSince(now) < 1 {
+                            Text(L("即將重置", "Any moment", "まもなく"))
+                        } else {
+                            let duration = countdownLong(reset, now: now)
+                            Text(L("\(duration) 後", "in \(duration)", "\(duration)後")).monospacedDigit()
+                        }
                     } else {
-                        Text("重置時間已到，待查")
+                        Text(L("重置時間已到，待查", "Reset due, check again", "リセット時刻経過・要確認"))
                     }
                 } else {
-                    Text("未提供重置時間")
+                    Text(L("未提供重置時間", "No reset time provided", "リセット時刻は未定"))
                 }
             }
             .font(.system(size: 10.5)).foregroundStyle(.secondary)
-            .lineLimit(1).minimumScaleFactor(0.84)
+            .lineLimit(2).minimumScaleFactor(0.88).fixedSize(horizontal: false, vertical: true)
         }
         .padding(7)
         .frame(maxWidth: .infinity, minHeight: 55, alignment: .leading)
@@ -587,10 +640,15 @@ struct QuotaTile: View {
     }
 
     private var detail: String {
-        if inactive { return "\(window.title)：官方暫不適用" }
-        var text = "\(window.title)：剩餘 \(percentText(window.remaining))"
-        if stale { text += "，非即時" }
-        if let reset = window.resetsAt { text += "，\(shortDate(reset)) 重置" }
+        let title = window.title
+        if inactive { return L("\(title) 官方暫不適用", "\(title) is currently unavailable", "\(title) は現在対象外です") }
+        let amount = percentText(window.remaining)
+        var text = L("\(title) 剩餘 \(amount)", "\(title), \(amount) remaining", "\(title) の残りは \(amount)")
+        if stale { text += L("，非即時", ", stale data", "、過去の値") }
+        if let reset = window.resetsAt {
+            let date = shortDate(reset)
+            text += L("，\(date) 重置", ", reset time \(date)", "、リセット時刻 \(date)")
+        }
         return text
     }
 }
@@ -622,6 +680,7 @@ private struct AccountRow: View {
     let onExpand: () -> Void
     let onSwitch: () -> Void
 
+    private var account: String { localMessage(record.email) }
     private var stale: Bool { isAgy || record.error != nil || record.snapshot?.headline?.resetsAt.map { $0 <= now } == true }
 
     private var summary: [(String, UsageWindow)] {
@@ -645,7 +704,7 @@ private struct AccountRow: View {
                         Image(systemName: expanded ? "chevron.down" : "chevron.right")
                             .font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(record.email).font(.system(size: 11.5, weight: .semibold))
+                            Text(account).font(.system(size: 11.5, weight: .semibold))
                                 .lineLimit(1).truncationMode(.middle)
                             Text(statusText).font(.system(size: 10)).foregroundStyle(.secondary)
                                 .lineLimit(1).truncationMode(.tail)
@@ -655,19 +714,26 @@ private struct AccountRow: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(expanded ? "收起帳號額度" : "展開帳號額度")
-                .accessibilityLabel("\(expanded ? "收起" : "展開") \(record.email) 額度")
+                .help(expanded ? L("收起帳號額度", "Hide quotas", "利用枠を閉じる")
+                      : L("展開帳號額度", "Show quotas", "利用枠を開く"))
+                .accessibilityLabel(expanded
+                    ? L("收起 \(account) 額度", "Hide quotas for \(account)", "\(account) の利用枠を閉じる")
+                    : L("展開 \(account) 額度", "Show quotas for \(account)", "\(account) の利用枠を開く"))
+                .accessibilityValue(statusText)
                 if canSwitch {
                     Button(action: onSwitch) {
-                        Label("切換", systemImage: "arrow.left.arrow.right")
+                        Label(L("切換", "Switch", "切り替え"), systemImage: "arrow.left.arrow.right")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(brand)
                             .padding(.horizontal, 8).padding(.vertical, 6)
                             .background(RoundedRectangle(cornerRadius: 7).fill(brand.opacity(0.12)))
                     }
                     .buttonStyle(.plain).fixedSize()
-                    .help(isAgy ? "開啟 Terminal，手動登入此 Google 帳號" : "切換到此帳號")
-                    .accessibilityLabel("切換至 \(record.email)")
+                    .help(isAgy
+                          ? L("開啟 Terminal，手動登入此 Google 帳號", "Open Terminal to sign in to this Google account manually",
+                              "ターミナルを開いてこの Google アカウントに手動でログイン")
+                          : L("切換到此帳號", "Switch to this account", "このアカウントに切り替え"))
+                    .accessibilityLabel(L("切換至 \(account)", "Switch to \(account)", "\(account) に切り替え"))
                 }
             }
 
@@ -677,7 +743,8 @@ private struct AccountRow: View {
                     ForEach(summary.indices, id: \.self) { i in
                         let (label, w) = summary[i]
                         HStack(spacing: 5) {
-                            Text(label).font(.system(size: 10.5, weight: .medium)).foregroundStyle(.secondary)
+                            Text(w.group == nil ? L("最緊額度", "Lowest remaining", "最小残量") : label)
+                                .font(.system(size: 10.5, weight: .medium)).foregroundStyle(.secondary)
                             Text(percentText(w.remaining)).font(.system(size: 11.5, weight: .bold)).monospacedDigit()
                                 .foregroundStyle(stale ? Color.secondary : Theme.level(w.remaining))
                             Spacer(minLength: 4)
@@ -692,11 +759,11 @@ private struct AccountRow: View {
                 if let snapshot = record.snapshot {
                     QuotaGrid(windows: snapshot.windows, now: now, stale: stale)
                 } else {
-                    Text("尚未取得此帳號額度。")
+                    Text(L("尚未取得此帳號額度。", "No quota data yet for this account.", "このアカウントの利用枠は未取得です。"))
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
                 if let error = record.error, !isAgy {
-                    Text(error).font(.system(size: 10.5)).foregroundStyle(.secondary)
+                    Text(localMessage(error)).font(.system(size: 10.5)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -707,14 +774,19 @@ private struct AccountRow: View {
     }
 
     private var statusText: String {
-        guard let snapshot = record.snapshot else { return "尚未讀取" }
-        return "\(stale ? "上次實測" : "資料時間") \(shortDate(snapshot.fetchedAt))\(stale ? " · 非即時" : "")"
+        guard let snapshot = record.snapshot else { return L("尚未讀取", "Not checked yet", "未取得") }
+        let date = shortDate(snapshot.fetchedAt)
+        if stale {
+            return L("上次實測 \(date) · 非即時", "Last checked \(date) · Stale", "前回取得 \(date) · 過去の値")
+        }
+        return L("資料時間 \(date)", "Checked \(date)", "取得日時 \(date)")
     }
 
     private func resetLabel(_ w: UsageWindow) -> String {
-        guard let reset = w.resetsAt else { return "未提供重置時間" }
-        if reset <= now { return "重置時間已到" }
-        return "\(resetMoment(reset, now: now)) 重置"
+        guard let reset = w.resetsAt else { return L("未提供重置時間", "No reset time provided", "リセット時刻は未定") }
+        if reset <= now { return L("重置時間已到", "Reset time reached", "リセット時刻経過") }
+        let date = resetMoment(reset, now: now)
+        return L("\(date) 重置", "Resets \(date)", "\(date) リセット")
     }
 }
 

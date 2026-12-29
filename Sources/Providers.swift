@@ -525,15 +525,15 @@ let allProviders: [Provider] = [CodexProvider(), ClaudeProvider(), AgyProvider()
 func loginScript(title: String, command: String) -> String {
     """
     #!/bin/zsh -l
-    # 由 AIUsageBar 產生：\(title)
+    # AIUsageBar
     export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$HOME/.npm-global/bin:$PATH"
     clear
-    echo "AIUsageBar：\(title)"
-    echo "執行：\(command)"
+    echo "AIUsageBar: \(localMessage(title))"
+    echo "\(L("執行", "Run", "実行")): \(command)"
     echo
     \(command)
     echo
-    echo "完成後可以關閉這個視窗，狀態列會在一分鐘內自動更新。"
+    echo "\(L("完成後可以關閉這個視窗，狀態列會在一分鐘內自動更新。", "You can close this window when finished. The menu bar updates within a minute.", "完了後はこのウインドウを閉じてください。メニューバーは1分以内に更新されます。"))"
 
     """
 }

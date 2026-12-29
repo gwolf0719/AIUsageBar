@@ -8,7 +8,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
 
 # 通用版：Apple Silicon 與 Intel 各編一次再合併。
-VERSION="${VERSION:-1.3.0}"
+VERSION="${VERSION:-1.4.0}"
 TMP="build/obj"; mkdir -p "$TMP"
 for arch in arm64 x86_64; do
   swiftc -O -swift-version 5 -target "$arch-apple-macosx14.0" -o "$TMP/AIUsageBar-$arch" Sources/*.swift
@@ -21,6 +21,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
   <key>CFBundleIdentifier</key><string>local.aiusagebar</string>
+  <key>CFBundleLocalizations</key><array><string>zh-Hant</string><string>en</string><string>ja</string></array>
   <key>CFBundleName</key><string>AIUsageBar</string>
   <key>CFBundleExecutable</key><string>AIUsageBar</string>
   <key>CFBundlePackageType</key><string>APPL</string>

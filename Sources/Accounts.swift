@@ -84,10 +84,13 @@ struct AccountVault {
     }
 
     /// 內容沒變就不寫，避免每 5 分鐘無意義地重寫。
-    func save(_ provider: String, _ credential: SavedCredential) {
-        guard load(provider, credential.key) != credential,
-              let data = try? Self.encoder.encode(credential) else { return }
-        try? writePrivateFile(data, to: url(provider, credential.key).path)
+    @discardableResult
+    func save(_ provider: String, _ credential: SavedCredential) -> Bool {
+        if load(provider, credential.key) == credential { return true }
+        do {
+            try writePrivateFile(Self.encoder.encode(credential), to: url(provider, credential.key).path)
+            return load(provider, credential.key) == credential
+        } catch { return false }
     }
 
     func delete(_ provider: String, _ key: String) throws {
@@ -96,9 +99,13 @@ struct AccountVault {
     }
 
     /// 切換前把會被改寫的設定檔留一份。
-    func backup(_ path: String, as name: String) {
-        guard let data = FileManager.default.contents(atPath: path) else { return }
-        try? writePrivateFile(data, to: dir.appendingPathComponent("backup-\(name)").path)
+    func backup(_ path: String, as name: String) throws {
+        let data: Data
+        do { data = try Data(contentsOf: URL(fileURLWithPath: path)) }
+        catch CocoaError.fileReadNoSuchFile { return }
+        let copy = dir.appendingPathComponent("backup-\(name)")
+        try writePrivateFile(data, to: copy.path)
+        guard try Data(contentsOf: copy) == data else { throw CocoaError(.fileWriteUnknown) }
     }
 
     // 只保存使用者指定的帳號 email，與其他 CLI 的憑證副本完全分開。
@@ -263,10 +270,12 @@ enum SwitchError: LocalizedError {
 /// 切換帳號：先把目前登入的憑證存好（之後才切得回來），備份設定檔，再寫入選定帳號。
 func switchAccount(_ source: CredentialSource, provider: String, to key: String, vault: AccountVault) throws {
     func perform() throws {
-        if let current = source.readActive() { vault.save(provider, current) }
+        if let current = source.readActive(), !vault.save(provider, current) {
+            throw SwitchError.missing("無法備份目前登入，已停止切換")
+        }
         guard let target = vault.load(provider, key) else { throw SwitchError.missing("找不到這個帳號存下來的登入資料") }
-        if let claude = source as? ClaudeProvider { vault.backup(claude.configPath, as: "claude.json") }
-        if let codex = source as? CodexProvider { vault.backup(codex.authPath, as: "codex-auth.json") }
+        if let claude = source as? ClaudeProvider { try vault.backup(claude.configPath, as: "claude.json") }
+        if let codex = source as? CodexProvider { try vault.backup(codex.authPath, as: "codex-auth.json") }
         try source.activate(target)
     }
     if source is ClaudeProvider {

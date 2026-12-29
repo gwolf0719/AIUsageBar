@@ -14,7 +14,8 @@ struct UsageWindow: Codable, Equatable {
 
     var remaining: Double { max(0, min(100, 100 - usedPercent)) }
     /// 含群組的完整名稱，例如「Gemini 每週」。
-    var title: String { group.map { "\($0) \(name)" } ?? name }
+    var stableTitle: String { group.map { "\($0) \(name)" } ?? name }
+    var title: String { group.map { "\(localMessage($0)) \(localQuotaName(name))" } ?? localQuotaName(name) }
 }
 
 struct Snapshot: Codable, Equatable {
@@ -100,7 +101,7 @@ enum QuotaHealth: Equatable {
 func countdown(_ date: Date?, now: Date = Date()) -> String {
     guard let date else { return "--" }
     let seconds = Int(date.timeIntervalSince(now))
-    if seconds <= 0 { return "已重置" }
+    if seconds <= 0 { return L("已重置", "Reset", "更新済み") }
     let m = seconds / 60
     if m >= 1440 { return "\(m / 1440)d\(m % 1440 / 60)h" }
     if m >= 60 { return "\(m / 60)h\(m % 60)m" }
@@ -110,8 +111,12 @@ func countdown(_ date: Date?, now: Date = Date()) -> String {
 /// 儀表板用的完整寫法：「4 天 13 小時」「4 小時 56 分」「58 分鐘」。
 func countdownLong(_ date: Date, now: Date = Date()) -> String {
     let seconds = Int(date.timeIntervalSince(now))
-    if seconds <= 0 { return "已重置" }
+    if seconds <= 0 { return L("已重置", "Reset", "更新済み") }
     let m = max(1, seconds / 60)
+    if AppLanguage.current != .zh {
+        let units = [(m/1440, L("天", "d", "日")), (m/60%24, L("小時", "h", "時間")), (m%60, L("分", "m", "分"))]
+        return units.prefix(m >= 1440 ? 2 : 3).filter { $0.0 > 0 }.map { "\($0.0)\($0.1)" }.joined(separator: " ")
+    }
     if m >= 1440 { return m % 1440 / 60 == 0 ? "\(m / 1440) 天" : "\(m / 1440) 天 \(m % 1440 / 60) 小時" }
     if m >= 60 { return m % 60 == 0 ? "\(m / 60) 小時" : "\(m / 60) 小時 \(m % 60) 分" }
     return "\(m) 分鐘"
@@ -122,17 +127,17 @@ func resetMoment(_ date: Date, now: Date = Date(), calendar: Calendar = .current
     let f = DateFormatter()
     f.calendar = calendar
     f.timeZone = calendar.timeZone
-    f.locale = Locale(identifier: "zh_TW")
+    f.locale = AppLanguage.current.locale
     f.dateFormat = "HH:mm"
     let clock = f.string(from: date)
     let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: now), to: calendar.startOfDay(for: date)).day ?? 0
-    if days == 0 { return "今天 \(clock)" }
-    if days == 1 { return "明天 \(clock)" }
+    if days == 0 { return L("今天", "Today", "今日") + " " + clock }
+    if days == 1 { return L("明天", "Tomorrow", "明日") + " " + clock }
     f.dateFormat = "EEE"
-    let weekday = f.string(from: date).replacingOccurrences(of: "週", with: "")
-    if days > 1 && days < 7 { return "週\(weekday) \(clock)" }
+    let weekday = f.string(from: date)
+    if days > 1 && days < 7 { return "\(weekday) \(clock)" }
     f.dateFormat = "M/d"
-    return "\(f.string(from: date)) 週\(weekday) \(clock)"
+    return "\(f.string(from: date)) \(weekday) \(clock)"
 }
 
 func percentText(_ value: Double) -> String { "\(Int(value.rounded()))%" }

@@ -5,7 +5,7 @@ macOS 狀態列小工具：同時顯示 ChatGPT、Claude、Gemini 訂閱的**剩
 
 A macOS menu bar app showing remaining quota and reset times for ChatGPT (Codex CLI), Claude (Claude Code) and Gemini (Antigravity), with local resource monitoring and optional cleanup. No telemetry.
 
-**首次使用**　從 [GitHub Releases](https://github.com/gwolf0719/AIUsageBar/releases/latest) 下載 DMG 或 ZIP。點選單列圖示後選「資源管理」，檢查適用範圍，再按「啟用」及「確認啟用並檢查」。新安裝預設關閉自動回收。可隨時在同頁停用，已移除的暫存環境需要重新建立。
+**首次使用**　從 [GitHub Releases](https://github.com/gwolf0719/AIUsageBar/releases/latest) 下載 DMG 或 ZIP。點選單列圖示，先在「資源管理」查看適用範圍。需要背景回收時，前往「設定」的資源管理區，按「啟用」及「確認啟用並檢查」。新安裝預設關閉自動回收。可隨時在同頁停用，已移除的暫存環境需要重新建立。
 
 狀態列每家一欄：上排是品牌圖示＋最緊那個額度的剩餘百分比，下排是多久後重置。
 
@@ -17,7 +17,7 @@ A macOS menu bar app showing remaining quota and reset times for ChatGPT (Codex 
   按「切換」會先把目前帳號的登入存起來，再把選定帳號寫回 CLI；已經開著的 `codex` / `claude` 要重開才會換帳號。
   Antigravity 一律用官方 agy CLI 卡片；不再顯示舊桌面版入口。
 - **Antigravity CLI（agy 1.5.22+）**：獨立使用官方 `agy usage --json`，顯示每個模型群組的 5 小時、每週剩餘額度與重置時間。官方停用的額度顯示「暫不適用」，不把空白重置時間推算成 100%。使用 `agy login --status` 在查詢前後核對 email。
-  官方 CLI 尚無指定帳號查詢或 profile 切換指令：只保存各帳號最後成功的額度快照，非目前登入帳號標示非即時。手動切換開啟官方登出／登入流程，由使用者選擇 Google 帳號；不擷取或搬移金鑰、不在背景換帳號。當前帳號低於 20% 時發出本機通知（需允許通知），同一額度週期只提醒一次。
+  官方 CLI 尚無指定帳號查詢或 profile 切換指令：只保存各帳號最後成功的額度快照，非目前登入帳號標示非即時。手動切換開啟官方登出／登入流程，由使用者選擇 Google 帳號；不擷取或搬移金鑰、不在背景換帳號。當前帳號低於設定門檻（預設 20%）時發出本機通知（需允許通知），同一額度週期只提醒一次。
 - 未登入時狀態列下排顯示「未登入」，卡片上出現「登入」按鈕：ChatGPT / Claude 會開終端機執行 `codex login` / `claude auth login`（在瀏覽器完成授權），Antigravity 會在 Terminal 開啟 agy 官方登入。之後 5 分鐘內每 15 秒自動檢查一次，登入完成就會更新。
 
 ## 資料來源
@@ -34,7 +34,7 @@ Codex 與不在使用中的帳號不會換發，過期時開一次對應的 CLI 
 Codex 寫 `~/.codex/auth.json`，Claude 寫鑰匙圈並更新 `~/.claude.json` 的 `oauthAccount`（寫之前先備份）。
 
 Codex / Claude 的登入副本存在 `~/Library/Application Support/AIUsageBar/accounts/`（權限 0600，跟 CLI 自己的 auth.json 同等級），
-不會上傳到任何地方。移除帳號會刪掉副本。
+不會上傳到任何地方。移除帳號會刪掉副本。用量歷史仍會保留信箱與額度。切換前若無法保存目前登入或備份既有設定檔，會停止切換。
 
 舊 Gemini CLI（`~/.gemini/oauth_creds.json`）這個帳號查配額會回 403 `SUBSCRIPTION_REQUIRED`，
 實際額度掛在 Antigravity；現在只顯示官方 agy CLI 查詢的額度，不需要開啟 Antigravity 桌面版。
@@ -57,14 +57,45 @@ shasum -a 256 -c SHA256SUMS.txt
 ```
 
 會編譯（Apple Silicon + Intel 通用版）、跑自我測試、安裝到 `~/Applications/AIUsageBar.app` 並啟動。
-打包發布檔：`./release.sh 1.3.0` 產生 `build/AIUsageBar-1.3.0.dmg` 與 `.zip`。
-開機自動啟動：勾選儀表板底部的「開機啟動」。背景回收有獨立的啟用開關。
+打包發布檔：`./release.sh 1.4.0` 產生 `build/AIUsageBar-1.4.0.dmg` 與 `.zip`。
+
+## 設定 / Settings / 設定（1.4.0）
+
+點選單列的 AIUsageBar，開啟第四個分頁「設定」。變更立即生效並保存在本機。
+
+| 項目 | 行為與預設值 |
+|---|---|
+| 語言 | 跟隨系統，或指定繁體中文、English、日本語。系統偏好沒有支援語言時顯示英文。 |
+| 登入時啟動 | 依 macOS 實際登記與允許狀態顯示。 |
+| 自動更新 | 每 5、10、15 或 30 分鐘更新額度，預設 5 分鐘。服務限流會延後查詢。 |
+| 選單列 | 至少保留一個服務。隱藏只改變顯示，工作台仍查詢所有服務。 |
+| Antigravity 通知 | 可停用或選擇低於 10%、20%、30% 時提醒，預設開啟並使用 20%。需 macOS 允許通知。選單列低額度樣式固定為低於 20%。 |
+| 背景自動回收 | 單獨啟用、更新或停用。排程固定每 5 分鐘檢查，與額度更新頻率無關。 |
+| 重設偏好 | 確認後重設語言、更新頻率、選單列及提醒。保留帳號、記錄、登入啟動和背景回收設定。 |
+
+**English** — Open the menu bar app and choose **Settings → Language → English**. Under **General**, choose whether to open at login. If approval is needed, use **System Settings → Login Items** and allow AIUsageBar to run in the background. Under **Resources**, automatic cleanup runs every five minutes even after you quit. It can permanently remove eligible temporary environments and caches. Disable it before uninstalling.
+
+**日本語** — メニューバーから **設定 → 言語 → 日本語** を選びます。ログイン時の起動は「一般」で変更できます。許可待ちの場合はシステム設定のログイン項目で AIUsageBar のバックグラウンド実行を許可してください。「リソース管理」で自動整理を有効にすると、アプリ終了後も5分ごとに確認し、対象の一時環境やキャッシュを完全に削除する場合があります。アンインストール前に無効にしてください。
+
+[設定畫面與偏好](Sources/Settings.swift)、[工作台入口](Sources/Dashboard.swift)、[更新與通知](Sources/App.swift)、[歷史訊息翻譯](Sources/LocalMessages.swift) 由 `--selftest` 檢查偏好保存、語系、通知鍵和登入項目。用 `--render-guard-demo build/demo -interfaceLanguage ja` 可離線檢查日文設定與資源管理，語言代碼亦可換成 `en`、`zh-Hant`。
+
+### 登入時啟動
+
+從「應用程式」打開 AIUsageBar，在「設定」的「一般」區開啟「登入時啟動」。macOS 會在你登入帳號後啟動選單列程式。背景回收另有獨立開關。
+
+若顯示「待允許」，按旁邊的「系統設定」，在「登入項目」確認「在登入時打開」列有 AIUsageBar，並在下方「背景 App 活動」開啟 AIUsageBar，重新打開工作台即可讀取最新狀態。若不需要自動啟動，可按「取消登記」。找不到程式時，請先確認已將 App 從 DMG 複製到「應用程式」，再從安裝位置啟動。
+
+登入設定由 [LoginItem.swift](Sources/LoginItem.swift) 統一向 macOS 讀取與更新。以下指令可檢查已安裝版本，安裝在系統應用程式目錄時請改用 `/Applications`。將 `status` 改為 `on` 或 `off` 可變更設定，只有達成指定狀態才回傳 0，開啟時待允許回傳 2，其他設定失敗回傳 1。
+
+```sh
+~/Applications/AIUsageBar.app/Contents/MacOS/AIUsageBar --login-item status
+```
 
 ## 紀錄
 
 `~/Library/Application Support/AIUsageBar/`
 
-- `history.jsonl`：每 5 分鐘查一次（Claude 約 10 分鐘一次；被限流時會自動拉長間隔，最長一小時），數值有變動才追加一行（provider、方案、各視窗已用百分比與重置時間）。
+- `history.jsonl`：預設每 5 分鐘查一次（Claude 約 10 分鐘一次；被限流時會自動拉長間隔，最長一小時），數值有變動才追加一行（provider、方案、各視窗已用百分比與重置時間）。
 - `last.json`：最近一次成功的結果，重啟或離線時先顯示這份。
 - `accounts/accounts.json`：各帳號（不含 token）最後的數字；`accounts/<家>-<雜湊>.json`：Codex/Claude 的登入副本。
 - `accounts/agy-accounts.json`、`accounts/agy-usage.json`：只保存追蹤 email 與官方 agy 額度快照（0600），沒有登入金鑰。
@@ -108,9 +139,9 @@ OpenAI、Claude、Gemini 的名稱與標誌屬於各自的公司，本專案與�
 
 `--cleanup-scan` 只做唯讀盤點；`--cleanup-test` 使用唯一暫存 fixture 與模擬垃圾桶；`--render-cleanup-demo <prefix>` 只畫假資料畫面。所有常規額度解析自測及清理 fixture 都由建置腳本執行。
 
-## 資源管理與背景自動回收（1.3.0）
+## 資源管理與背景自動回收（1.4.0）
 
-[背景工具](tools/resource_guard.py)使用獨立的使用者 LaunchAgent，每五分鐘執行一次，選單列 App 關閉時也能運作。原有的手動清理與垃圾桶復原流程保持不變。可在「資源管理」查看執行時間、略過原因與最近回收紀錄。按「重新整理」只會讀取狀態。已安裝舊版排程時，按「更新」確認套用新腳本。移除 App 前請先在同頁停用排程。
+[背景工具](tools/resource_guard.py)使用獨立的使用者 LaunchAgent，每五分鐘執行一次，選單列 App 關閉時也能運作。原有的手動清理與垃圾桶復原流程保持不變。可在「資源管理」查看執行時間、略過原因與最近回收紀錄。按「重新整理」只會讀取狀態。開關集中在「設定」分頁，已安裝舊版排程時按「更新」確認套用新腳本。移除 App 前請先在同頁停用排程。
 
 背景工具會在本機查核程序名稱、命令列、開啟檔案和相關環境變數。只針對符合標記的測試程序讀取對應 Codex 任務紀錄末段，以確認是否結束。紀錄保存在個人 Application Support，內含待複查的程序識別資訊與任務代號，請勿公開。
 

@@ -1,5 +1,4 @@
 import AppKit
-import ServiceManagement
 
 // 命令列模式（驗證用）：
 //   --selftest            跑解析器與格式化的自我測試
@@ -12,17 +11,24 @@ import ServiceManagement
 //   --accounts-test       用暫存檔與測試用鑰匙圈項目演練「存帳號→切換→切回」，不碰真正的登入
 
 let args = CommandLine.arguments
+if args.contains("--selftest") || args.contains("--accounts-test") {
+    AppLanguage.testLanguage = .zh
+}
 
 func describe(_ results: [String: Result<Snapshot, UsageError>]) {
     for p in allProviders {
         switch results[p.id] {
         case .success(let s):
-            print("\(p.title)  方案：\(s.plan ?? "?")")
+            print("\(localMessage(p.title))  \(L("方案", "Plan", "プラン")): \(s.plan ?? "?")")
             for w in s.windows {
-                print("  \(w.headline ? "*" : " ") \(w.title)：\(w.disabled == true ? "暫不適用" : "剩 " + percentText(w.remaining) + "，" + countdown(w.resetsAt) + " 後重置")")
+                let amount = percentText(w.remaining)
+                let time = countdown(w.resetsAt)
+                let state = w.disabled == true ? L("暫不適用", "Unavailable", "対象外") :
+                    L("剩 \(amount)，\(time) 後重置", "\(amount) left, resets in \(time)", "残り \(amount)、\(time) 後にリセット")
+                print("  \(w.headline ? "*" : " ") \(w.title): \(state)")
             }
-        case .failure(let e): print("\(p.title)  ⚠︎ \(e.message)")
-        case nil: print("\(p.title)  （無結果）")
+        case .failure(let e): print("\(localMessage(p.title))  \(localMessage(e.message))")
+        case nil: print("\(localMessage(p.title))  \(L("無結果", "No result", "データなし"))")
         }
     }
 }
@@ -31,23 +37,30 @@ if args.contains("--guard-status") {
     do {
         let report = try GuardCommand.status.run()
         let usage = HostUsage.read()
-        print("記憶體壓力 \(usage.pressure) · 可用 \(usage.free.map(diskBytes) ?? "—")")
-        print("背景回收 \(report.state) · 待複查 \(report.pending) · 歷史 \(report.history.count)")
+        print(L("記憶體壓力", "Memory pressure", "メモリプレッシャー") + " " + usage.displayPressure + " · " + L("磁碟可用", "Free disk", "空き容量") + " " + (usage.free.map(diskBytes) ?? "—"))
+        print(L("背景回收", "Cleanup", "自動整理") + " " + report.state + " · " + L("待複查", "Pending", "再確認待ち") + " \(report.pending) · " + L("歷史", "History", "履歴") + " \(report.history.count)")
         exit(0)
-    } catch { print("無法讀取資源回收狀態"); exit(1) }
+    } catch { print(L("無法讀取資源回收狀態", "Cleanup status unavailable", "自動整理の状態を取得できません")); exit(1) }
 } else if let i = args.firstIndex(of: "--render-guard-demo"), i+1 < args.count {
     Task { @MainActor in
         let model = DashboardModel()
         model.tab = "guard"
         let guardModel = model.guardModel
         guardModel.demo = true
+        model.loginItem = LoginItem(status: .requiresApproval)
         guardModel.usage = HostUsage(pressure: "正常", swap: 400_000_000, free: 45_000_000_000, total: 1_000_000_000_000)
         let demo = #"{"enabled":true,"running":false,"failed":false,"outdated":false,"pending":0,"history":[[1798509624,"npx",12],[1798509624,"electron",2]],"results":{"electron":"ok","npx":"ok","uv":"busy"},"due":{}}"#
         guardModel.report = try! JSONDecoder().decode(GuardReport.self, from: Data(demo.utf8))
         renderDashboardPNG(model, dark: false, to: args[i+1] + "-light.png")
         renderDashboardPNG(model, dark: true, to: args[i+1] + "-dark.png")
         guardModel.report = try! JSONDecoder().decode(GuardReport.self, from: Data(demo.replacingOccurrences(of: "true", with: "false").utf8))
+        model.tab = "settings"
+        renderDashboardPNG(model, dark: false, to: args[i+1] + "-settings.png")
+        model.loginItem = LoginItem(status: .enabled)
+        renderDashboardPNG(model, dark: true, to: args[i+1] + "-enabled.png")
+        model.loginItem = LoginItem(status: .notFound)
         guardModel.confirming = true
+        renderDashboardPNG(model, dark: false, to: args[i+1] + "-confirm.png")
         model.maxCardsHeight = 320
         renderDashboardPNG(model, dark: false, to: args[i+1] + "-short.png")
         exit(0)
@@ -58,9 +71,12 @@ if args.contains("--guard-status") {
 } else if args.contains("--cleanup-scan") {
     let scan = CleanupEngine.live().scan()
     for f in scan.footprints {
-        print("\(f.title): \(f.present ? diskBytes(f.bytes) : "未發現或不可讀")\(f.partial ? "（部分）" : "") · \(f.busy ? "唯讀／使用中或未知" : "候選 \(f.candidates)") · \(f.rootsRead) roots / \(f.entries) entries")
+        let bytes = f.present ? diskBytes(f.bytes) : L("未發現或不可讀", "Missing or unreadable", "不明または読み取り不可")
+        let partial = f.partial ? L("（部分）", " (partial)", "（一部）") : ""
+        let status = f.busy ? L("唯讀／使用中或未知", "Read only / busy or unknown", "読み取り専用／使用中または不明") : L("候選", "Candidates", "候補") + " \(f.candidates)"
+        print("\(f.displayTitle): \(bytes)\(partial) · \(status) · \(f.rootsRead) roots / \(f.entries) entries")
     }
-    print("安全候選：\(scan.candidates.count) 項")
+    print(L("安全候選", "Eligible files", "対象ファイル") + ": \(scan.candidates.count)")
     exit(0)
 } else if args.contains("--selftest") {
     let usage = runSelfTest()
@@ -266,10 +282,8 @@ if args.contains("--guard-status") {
     // 驗證用：走跟「點這裡登入」完全相同的 .command 開啟路徑，只是指令換成建立一個標記檔。
     let ok = performLogin(.terminal(title: "AIUsageBar 終端機測試", command: "touch '\(args[i + 1])'"))
     print(ok ? "已交給終端機開啟" : "開啟失敗")
-} else if let i = args.firstIndex(of: "--login-item"), i + 1 < args.count {
-    if args[i + 1] == "on" { setLoginItem(true) }
-    if args[i + 1] == "off" { setLoginItem(false) }
-    print("登入時自動啟動：\(SMAppService.mainApp.status == .enabled ? "開" : "關")")
+} else if let i = args.firstIndex(of: "--login-item") {
+    exit(LoginItem.command(i + 1 < args.count ? args[i + 1] : ""))
 } else {
     MainActor.assumeIsolated {
         // 瀏海機種選單列太擠時，新項目會被排到最左邊而看不見；第一次啟動時預設放在靠右的位置。

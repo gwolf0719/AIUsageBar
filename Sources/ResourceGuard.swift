@@ -15,10 +15,15 @@ struct GuardEvent: Decodable {
 
     var description: String {
         switch kind {
-        case "npx": return "已回收 \(amount) 個 npx 環境"
-        case "electron": return "已移除 \(amount) 個 Electron 壓縮檔"
-        case "uv": return "uv 已清理，可用空間變化 \(diskBytes(amount))"
-        default: return "已對 \(amount) 個測試程序送出結束要求"
+        case "npx":
+            return L("已回收 \(amount) 個 npx 環境", "npx environments removed: \(amount)", "npx 環境を \(amount) 件削除")
+        case "electron":
+            return L("已移除 \(amount) 個 Electron 壓縮檔", "Electron archives removed: \(amount)", "Electron 圧縮ファイルを \(amount) 件削除")
+        case "uv":
+            let delta = diskBytes(amount)
+            return L("uv 已清理，可用空間變化 \(delta)", "uv cleaned · free space change: \(delta)", "uv を整理 · 空き容量の変化 \(delta)")
+        default:
+            return L("已對 \(amount) 個測試程序送出結束要求", "Test processes asked to quit: \(amount)", "テストプロセス \(amount) 件に終了を要求")
         }
     }
 }
@@ -32,27 +37,27 @@ struct GuardReport: Decodable {
     let due: [String: Double]
 
     var state: String {
-        if !enabled { return "未啟用" }
-        if running { return "正在檢查" }
-        if failed { return "上次執行失敗" }
-        if outdated { return "有更新可用" }
-        if let checked, Date().timeIntervalSince1970 - checked > 1200 { return "等候排程回報" }
-        return "已啟用"
+        if !enabled { return L("未啟用", "Off", "オフ") }
+        if running { return L("正在檢查", "Checking", "確認中") }
+        if failed { return L("上次執行失敗", "Last run failed", "前回の実行に失敗") }
+        if outdated { return L("有更新可用", "Update available", "アップデートあり") }
+        if let checked, Date().timeIntervalSince1970 - checked > 1200 { return L("等候排程回報", "Waiting for status", "実行報告待ち") }
+        return L("已啟用", "On", "オン")
     }
 
     func result(_ key: String, lowSpace: Bool) -> String {
-        if !enabled { return "已停用" }
-        if !lowSpace { return "空間充足" }
+        if !enabled { return L("已停用", "Disabled", "無効") }
+        if !lowSpace { return L("空間充足", "Enough free space", "空き容量は十分です") }
         switch results[key] {
-        case "busy": return "使用中，稍後重試"
-        case "missing": return "未找到工具或快取"
-        case "recent": return "近期有變動"
-        case "changed": return "狀態改變，已保留"
-        case "version", "unknown-layout": return "版本或結構未支援"
-        case "empty": return "無暫存環境"
-        case "ok": return "已檢查"
-        case nil: return "等待檢查"
-        default: return "無法確認，稍後重試"
+        case "busy": return L("使用中，稍後重試", "Busy · retry later", "使用中 · 後で再試行")
+        case "missing": return L("未找到工具或快取", "Tool or cache missing", "ツールかキャッシュなし")
+        case "recent": return L("近期有變動", "Recently changed", "最近変更あり")
+        case "changed": return L("狀態改變，已保留", "Changed · kept", "変更を検出 · 保持")
+        case "version", "unknown-layout": return L("版本或結構未支援", "Unsupported version or layout", "未対応のバージョンまたは構成")
+        case "empty": return L("無暫存環境", "No temporary environments", "一時環境なし")
+        case "ok": return L("已檢查", "Checked", "確認済み")
+        case nil: return L("等待檢查", "Pending check", "確認待ち")
+        default: return L("無法確認，稍後重試", "Unverified · retry later", "未確認 · 後で再試行")
         }
     }
 }
@@ -85,6 +90,15 @@ struct HostUsage {
     var free: Int64?
     var total: Int64?
 
+    var displayPressure: String {
+        switch pressure {
+        case "正常": return L("正常", "Normal", "正常")
+        case "偏高": return L("偏高", "Elevated", "高め")
+        case "嚴重": return L("嚴重", "Critical", "深刻")
+        default: return L("未知", "Unknown", "不明")
+        }
+    }
+
     var lowSpace: Bool {
         guard let free, let total else { return true }
         return free < total / 10
@@ -115,7 +129,23 @@ struct HostUsage {
 final class GuardModel: ObservableObject {
     @Published var report: GuardReport?
     @Published var usage = HostUsage()
-    @Published var message: String?
+    private enum Problem { case missingTools, status }
+    @Published private var problem: Problem?
+
+    var message: String? {
+        switch problem {
+        case .missingTools:
+            return L("需安裝 Xcode Command Line Tools 和 Python 3.9 以上。",
+                     "Install Xcode Command Line Tools and Python 3.9 or later.",
+                     "Xcode Command Line Tools と Python 3.9 以降が必要です。")
+        case .status:
+            return L("無法確認排程。請檢查系統設定的背景項目，或等目前檢查結束再試。",
+                     "Couldn’t verify the schedule. Check background items in System Settings or retry after the current check finishes.",
+                     "スケジュールを確認できません。システム設定でバックグラウンド項目を確認するか、現在のチェックが終わってから再試行してください。")
+        case nil: return nil
+        }
+    }
+
     @Published var loading = false
     @Published var confirming = false
     var demo = false
@@ -137,83 +167,145 @@ final class GuardModel: ObservableObject {
             switch result {
             case .success(let value):
                 report = value
-                message = nil
+                problem = nil
             case .failure(let error):
-                message = (error as? CocoaError)?.code == .fileNoSuchFile ?
-                    "需安裝 Xcode Command Line Tools 和 Python 3.9 以上。" :
-                    "無法確認排程。請檢查系統設定的背景項目，或等目前檢查結束再試。"
-                if command == .status { report = nil }
+                problem = (error as? CocoaError)?.code == .fileNoSuchFile ? .missingTools : .status
+                report = nil
+                confirming = false
             }
             loading = false
         }
     }
 }
 
+private func guardStamp(_ value: Double) -> String {
+    Date(timeIntervalSince1970: value).formatted(.dateTime.month(.twoDigits).day(.twoDigits)
+        .hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).locale(AppLanguage.current.locale))
+}
+
+private struct GuardStatus: View {
+    @ObservedObject var model: GuardModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(L("背景自動回收", "Automatic cleanup", "バックグラウンド自動整理"))
+                .font(.system(size: 14, weight: .semibold))
+            Text(model.report?.state ?? (model.loading ? L("讀取中", "Loading", "読み込み中") : L("無法讀取", "Status unavailable", "取得できません")))
+                .foregroundStyle(.secondary)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct GuardSettings: View {
+    @ObservedObject var model: GuardModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                GuardStatus(model: model)
+                Spacer()
+                if let report = model.report, !report.running {
+                    if report.enabled && report.outdated {
+                        Button(L("更新", "Update", "更新")) { model.confirming = true }
+                    }
+                    Button(report.enabled ? L("停用", "Disable", "無効にする") : L("啟用", "Enable", "有効にする")) {
+                        if report.enabled { model.refresh(.disable) }
+                        else { model.confirming = true }
+                    }
+                } else {
+                    Button(L("重新整理", "Refresh", "再読み込み")) { model.refresh() }
+                }
+            }
+            .disabled(model.loading || model.confirming)
+            if model.confirming, let report = model.report {
+                Text(L("每 5 分鐘檢查一次，結束工作台後仍會執行。會終止符合條件的專用測試程序，並永久移除符合條件的快取與環境，再次使用時可能需要下載。",
+                       "Checks run every 5 minutes, even after you quit the app. Eligible dedicated test processes are stopped and eligible caches and environments are permanently removed. You may need to download them again.",
+                       "アプリの終了後も 5 分ごとに確認します。対象の専用テストプロセスを停止し、対象のキャッシュと環境を完全に削除するため、次回の使用時に再ダウンロードが必要になる場合があります。"))
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button(L("取消", "Cancel", "キャンセル")) { model.confirming = false }
+                    Button(report.enabled ? L("確認更新並檢查", "Update and check", "更新して確認") :
+                               L("確認啟用並檢查", "Enable and check", "有効にして確認")) {
+                        model.refresh(.enable)
+                    }
+                    .disabled(model.loading || report.running)
+                }
+            } else {
+                Text(L("每 5 分鐘檢查一次，結束工作台後仍會執行。", "When enabled, checks run every 5 minutes even after you quit the app.",
+                       "有効にすると、アプリ終了後も 5 分ごとに確認します。"))
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if let message = model.message {
+                Text(message).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .font(.system(size: 12)).controlSize(.small)
+        .onAppear { model.refresh() }
+    }
+}
+
 struct GuardPanel: View {
     @ObservedObject var model: GuardModel
+    let openSettings: () -> Void
     private var report: GuardReport? { model.report }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
-            HStack(spacing: 9) {
-                metric("記憶體壓力", icon: "memorychip", value: model.usage.pressure,
-                       note: model.usage.swap.map { "交換空間已用 " + diskBytes($0) } ?? "交換空間未知")
-                metric("磁碟可用", icon: "internaldrive", value: model.usage.free.map(diskBytes) ?? "—",
-                       note: "低於 10% 才檢查快取")
+            HStack(alignment: .top, spacing: 9) {
+                metric(L("記憶體壓力", "Memory pressure", "メモリプレッシャー"), icon: "memorychip",
+                       value: model.usage.displayPressure,
+                       note: model.usage.swap.map { L("交換空間已用 ", "Swap used: ", "スワップ使用量 ") + diskBytes($0) }
+                           ?? L("交換空間未知", "Swap unknown", "スワップ使用量不明"))
+                metric(L("磁碟可用", "Free disk space", "ディスク空き容量"), icon: "internaldrive",
+                       value: model.usage.free.map(diskBytes) ?? "—",
+                       note: L("低於 10% 才檢查快取", "Cache checks below 10% free", "空き 10% 未満でキャッシュ確認"))
             }
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("背景自動回收").font(.system(size: 14, weight: .semibold))
-                    Text(report?.state ?? (model.loading ? "讀取中" : "無法讀取")).foregroundStyle(.secondary)
+                    GuardStatus(model: model)
                     Spacer()
-                    if let report {
-                        Button(report.enabled ? "停用" : "啟用") {
-                            if report.enabled { model.refresh(.disable) }
-                            else { model.confirming = true }
-                        }.disabled(model.loading || report.running || model.confirming)
-                        if report.outdated && report.enabled {
-                            Button("更新") { model.confirming = true }.disabled(model.loading || report.running)
-                        }
-                    }
+                    Button(L("回收設定", "Cleanup settings", "自動整理の設定"), action: openSettings)
                 }
-                if model.confirming {
-                    Text("每 5 分鐘檢查一次，結束工作台後仍會執行。符合條件的快取與環境會永久移除，再次使用時可能需要下載。")
-                        .fixedSize(horizontal: false, vertical: true)
-                    HStack {
-                        Button("取消") { model.confirming = false }
-                        Button("確認啟用並檢查") { model.refresh(.enable) }
-                    }
-                } else if let checked = report?.checked {
-                    Text("上次執行 \(stamp(checked))" + (report?.enabled == true ? " · 每 5 分鐘檢查" : ""))
+                if let checked = report?.checked {
+                    Text(L("上次執行 ", "Last run: ", "前回の実行 ") + guardStamp(checked)
+                         + (report?.enabled == true ? L(" · 每 5 分鐘檢查", " · Every 5 minutes", " · 5 分ごとに確認") : ""))
                         .foregroundStyle(.secondary)
                 }
                 if let message = model.message {
                     Text(message).fixedSize(horizontal: false, vertical: true)
                 }
                 Divider()
-                row("任務專用測試程序", "\(report?.pending ?? 0) 個待複查")
-                Text("只處理有專用標記的模擬器和遊戲預覽。任務結束 30 分鐘後再複查，保留共用裝置。")
+                let pending = report?.pending ?? 0
+                row(L("任務專用測試程序", "Task-specific test processes", "タスク専用テストプロセス"),
+                    L("\(pending) 個待複查", "\(pending) pending review", "再確認待ち \(pending) 件"))
+                Text(L("只處理有專用標記的模擬器和遊戲預覽。任務結束 30 分鐘後再複查，保留共用裝置。",
+                       "Only tagged simulators and game previews are rechecked 30 minutes after a task ends. Shared devices are kept.",
+                       "専用の印があるシミュレータとゲームプレビューのみ、タスク終了の 30 分後に再確認します。共有デバイスは保持します。"))
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 if let report {
                     Divider()
-                    ForEach(["uv", "npx", "electron"], id: \.self) { key in
-                        row(["uv": "uv 快取環境", "npx": "npx 環境 · 60 天", "electron": "Electron 下載 · 30 天"][key]!,
-                            report.result(key, lowSpace: model.usage.lowSpace))
-                    }
+                    row(L("uv 快取環境", "uv cache", "uv キャッシュ環境"), report.result("uv", lowSpace: model.usage.lowSpace))
+                    row(L("npx 環境 · 60 天", "npx environments · 60 days", "npx 環境 · 60 日"), report.result("npx", lowSpace: model.usage.lowSpace))
+                    row(L("Electron 下載 · 30 天", "Electron downloads · 30 days", "Electron ダウンロード · 30 日"), report.result("electron", lowSpace: model.usage.lowSpace))
                     if report.enabled, let due = report.due["uv"], report.results["uv"] == "busy",
                        due > Date().timeIntervalSince1970, model.usage.lowSpace {
-                        Text("uv 下次檢查約在 \(stamp(due))").foregroundStyle(.secondary)
+                        let time = guardStamp(due)
+                        Text(L("uv 下次檢查約在 \(time)", "Next uv check around \(time)", "uv の次回確認は \(time) 頃"))
+                            .foregroundStyle(.secondary)
                     }
                 }
-                Text("uv 閒置且目錄 12 小時未變動時，可清除整批快取環境。保留專案、資料庫與對話。")
+                Text(L("uv 閒置且目錄 12 小時未變動時，可清除整批快取環境。保留專案、資料庫與對話。",
+                       "All cached uv environments may be removed when uv is idle and the folder has been unchanged for 12 hours. Projects, databases and chats are kept.",
+                       "uv が未使用でフォルダに 12 時間変更がない場合、キャッシュされた環境を一括削除できます。プロジェクト、データベース、会話は保持します。"))
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             .padding(12).background(RoundedRectangle(cornerRadius: 10).fill(Theme.card))
             HStack {
-                Text("最近回收").font(.system(size: 13, weight: .semibold))
+                Text(L("最近回收", "Recent cleanup", "最近の整理履歴")).font(.system(size: 13, weight: .semibold))
                 Spacer()
                 if report?.checked != nil {
-                    Button("查看紀錄") {
+                    Button(L("查看紀錄", "Show log", "ログを表示")) {
                         let dir = FileManager.default.homeDirectoryForCurrentUser
                             .appendingPathComponent("Library/Application Support/AIUsageBar/guard/status.json")
                         NSWorkspace.shared.activateFileViewerSelecting([dir])
@@ -221,9 +313,9 @@ struct GuardPanel: View {
                 }
             }
             if let events = report?.history, !events.isEmpty {
-                ForEach(events.indices, id: \.self) { i in row(events[i].description, stamp(events[i].time)) }
+                ForEach(events.indices, id: \.self) { i in row(events[i].description, guardStamp(events[i].time)) }
             } else {
-                Text("尚無回收紀錄").foregroundStyle(.secondary)
+                Text(L("尚無回收紀錄", "No cleanup history yet", "整理履歴はまだありません")).foregroundStyle(.secondary)
             }
         }
         .font(.system(size: 12)).controlSize(.small)
@@ -234,20 +326,20 @@ struct GuardPanel: View {
         }
     }
 
-    private func stamp(_ value: Double) -> String {
-        Date(timeIntervalSince1970: value).formatted(.dateTime.month(.twoDigits).day(.twoDigits)
-            .hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).locale(Locale(identifier: "zh_TW")))
-    }
-
     private func row(_ label: String, _ value: String) -> some View {
-        HStack { Text(label); Spacer(); Text(value).foregroundStyle(.secondary).monospacedDigit() }
+        HStack {
+            Text(label)
+            Spacer(minLength: 6)
+            Text(value).foregroundStyle(.secondary).monospacedDigit().multilineTextAlignment(.trailing)
+        }
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func metric(_ title: String, icon: String, value: String, note: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Label(title, systemImage: icon).foregroundStyle(.secondary)
             Text(value).font(.system(size: 20, weight: .semibold, design: .rounded)).monospacedDigit()
-            Text(note).font(.system(size: 11)).foregroundStyle(.secondary)
+            Text(note).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }.frame(maxWidth: .infinity, alignment: .leading).padding(11)
             .background(RoundedRectangle(cornerRadius: 10).fill(Theme.card))
     }
