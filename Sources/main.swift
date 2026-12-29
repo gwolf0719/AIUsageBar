@@ -19,7 +19,7 @@ func describe(_ results: [String: Result<Snapshot, UsageError>]) {
         case .success(let s):
             print("\(p.title)  方案：\(s.plan ?? "?")")
             for w in s.windows {
-                print("  \(w.headline ? "*" : " ") \(w.title)：剩 \(percentText(w.remaining))，\(countdown(w.resetsAt)) 後重置")
+                print("  \(w.headline ? "*" : " ") \(w.title)：\(w.disabled == true ? "暫不適用" : "剩 " + percentText(w.remaining) + "，" + countdown(w.resetsAt) + " 後重置")")
             }
         case .failure(let e): print("\(p.title)  ⚠︎ \(e.message)")
         case nil: print("\(p.title)  （無結果）")
@@ -27,10 +27,76 @@ func describe(_ results: [String: Result<Snapshot, UsageError>]) {
     }
 }
 
-if args.contains("--selftest") {
-    exit(runSelfTest() ? 0 : 1)
+if args.contains("--guard-status") {
+    do {
+        let report = try GuardCommand.status.run()
+        let usage = HostUsage.read()
+        print("記憶體壓力 \(usage.pressure) · 可用 \(usage.free.map(diskBytes) ?? "—")")
+        print("背景回收 \(report.state) · 待複查 \(report.pending) · 歷史 \(report.history.count)")
+        exit(0)
+    } catch { print("無法讀取資源回收狀態"); exit(1) }
+} else if let i = args.firstIndex(of: "--render-guard-demo"), i+1 < args.count {
+    Task { @MainActor in
+        let model = DashboardModel()
+        model.tab = "guard"
+        let guardModel = model.guardModel
+        guardModel.demo = true
+        guardModel.usage = HostUsage(pressure: "正常", swap: 400_000_000, free: 45_000_000_000, total: 1_000_000_000_000)
+        let demo = #"{"enabled":true,"running":false,"failed":false,"outdated":false,"pending":0,"history":[[1798509624,"npx",12],[1798509624,"electron",2]],"results":{"electron":"ok","npx":"ok","uv":"busy"},"due":{}}"#
+        guardModel.report = try! JSONDecoder().decode(GuardReport.self, from: Data(demo.utf8))
+        renderDashboardPNG(model, dark: false, to: args[i+1] + "-light.png")
+        renderDashboardPNG(model, dark: true, to: args[i+1] + "-dark.png")
+        guardModel.report = try! JSONDecoder().decode(GuardReport.self, from: Data(demo.replacingOccurrences(of: "true", with: "false").utf8))
+        guardModel.confirming = true
+        model.maxCardsHeight = 320
+        renderDashboardPNG(model, dark: false, to: args[i+1] + "-short.png")
+        exit(0)
+    }
+    RunLoop.main.run()
+} else if args.contains("--cleanup-test") {
+    exit(runCleanupTest() ? 0 : 1)
+} else if args.contains("--cleanup-scan") {
+    let scan = CleanupEngine.live().scan()
+    for f in scan.footprints {
+        print("\(f.title): \(f.present ? diskBytes(f.bytes) : "未發現或不可讀")\(f.partial ? "（部分）" : "") · \(f.busy ? "唯讀／使用中或未知" : "候選 \(f.candidates)") · \(f.rootsRead) roots / \(f.entries) entries")
+    }
+    print("安全候選：\(scan.candidates.count) 項")
+    exit(0)
+} else if args.contains("--selftest") {
+    let usage = runSelfTest()
+    let cleanup = runCleanupTest()
+    exit(usage && cleanup ? 0 : 1)
 } else if args.contains("--accounts-test") {
     exit(runAccountsTest() ? 0 : 1)
+} else if let i = args.firstIndex(of: "--track-agy-accounts") {
+    let emails = Array(args.dropFirst(i + 1))
+    guard emails.count == 2 else { print("請提供兩個 Google 帳號 email"); exit(1) }
+    do { try AccountVault().saveAgyAccounts(emails); print("已保存兩個追蹤帳號（僅 email）") }
+    catch { print("帳號設定失敗"); exit(1) }
+} else if let i = args.firstIndex(of: "--verify-agy"), i + 1 < args.count {
+    // 只實跑官方 agy，不觸發其他服務；本機私有額度快照與截圖，無登入變更。
+    Task { @MainActor in
+        let vault = AccountVault()
+        let (states, book) = await refreshEverything([AgyProvider()], states: [:], book: vault.loadBook(), vault: vault)
+        do { try vault.saveAgyBook(book) }
+        catch { print("agy 快照保存失敗"); exit(1) }
+        let model = DashboardModel()
+        model.providers = [AgyProvider()]
+        model.states = states; model.book = book
+        model.lastRefresh = Date()
+        model.maxCardsHeight = 950
+        renderDashboardPNG(model, dark: false, to: args[i+1] + "-light.png")
+        renderDashboardPNG(model, dark: true, to: args[i+1] + "-dark.png")
+        if let s = states["agy"]?.snapshot {
+            print("已核實目前 agy 帳號：\(s.account ?? "?")")
+            describe(["agy": .success(s)])
+            for r in book.others("agy") { print("其他帳號：\(r.email)・\(r.snapshot == nil ? "尚未讀取" : "上次實測")") }
+            exit(0)
+        }
+        print(states["agy"]?.error ?? "agy 尚無資料")
+        exit(1)
+    }
+    RunLoop.main.run()
 } else if args.contains("--dump") || args.contains("--snapshot") {
     Task {
         let results = await fetchAll(allProviders)
@@ -45,6 +111,88 @@ if args.contains("--selftest") {
             columns.append(StatusColumn(icon: "claude", label: "CL", top: "12%", bottom: "45m", low: true))
             columns.append(StatusColumn(icon: "gemini", label: "GM", top: "60%", bottom: "2h10m", dim: true))
             try? StatusRenderer.writePNG(StatusRenderer.image(columns), to: args[i + 1])
+        }
+        exit(0)
+    }
+    RunLoop.main.run()
+} else if let i = args.firstIndex(of: "--render-cleanup-demo"), i + 1 < args.count {
+    Task { @MainActor in
+        let model = DashboardModel(); model.tab = "disk"
+        var scan = CleanupScan()
+        scan.footprints = [
+            DiskFootprint(id: "codex", title: "Codex", bytes: 8_900_000_000, present: true, partial: true, busy: true),
+            DiskFootprint(id: "claude", title: "Claude / Claude Code", bytes: 1_200_000_000, present: true, busy: true),
+            DiskFootprint(id: "agy", title: "Antigravity / Gemini", bytes: 250_000_000, present: true),
+            DiskFootprint(id: "orca", title: "Orca", bytes: 4_400_000_000, present: true, busy: true),
+            DiskFootprint(id: "other", title: "其他 AI 工具", bytes: 45_000_000, present: true)]
+        scan.bytesAvailable = 15_000_000_000
+        model.diskCleanup.snapshot = scan
+        renderDashboardPNG(model, dark: false, to: args[i+1] + "-light.png")
+        model.maxCardsHeight = 350
+        renderDashboardPNG(model, dark: true, to: args[i+1] + "-short.png")
+        exit(0)
+    }
+    RunLoop.main.run()
+} else if let i = (args.firstIndex(of: "--render-dashboard-preview") ?? args.firstIndex(of: "--render-dashboard-demo")), i + 1 < args.count {
+    // UI 驗收專用。只讀本機既有快照或全部假資料，不打任何額度 API。
+    Task { @MainActor in
+        let model = DashboardModel()
+        let now = Date()
+        model.now = now
+        if args.contains("--render-dashboard-demo") {
+            func snap(_ email: String, _ plan: String?, _ windows: [UsageWindow], offset: TimeInterval = 0) -> Snapshot {
+                Snapshot(plan: plan, windows: windows, fetchedAt: now.addingTimeInterval(offset), account: email, accountKey: email)
+            }
+            let codex = snap("demo.personal@example.com", "Pro", [
+                UsageWindow(name: "5 小時", usedPercent: 28, resetsAt: now.addingTimeInterval(2*3600)),
+                UsageWindow(name: "每週", usedPercent: 71, resetsAt: now.addingTimeInterval(86400*3))])
+            let claude = snap("demo.work@example.com", "Max 5x", [
+                UsageWindow(name: "5 小時", usedPercent: 9, resetsAt: now.addingTimeInterval(4*3600)),
+                UsageWindow(name: "每週", usedPercent: 24, resetsAt: now.addingTimeInterval(86400*5))])
+            let agy = snap("demo.company@example.com", nil, [
+                UsageWindow(name: "每週", usedPercent: 0, resetsAt: now.addingTimeInterval(86400*6+3600), group: "Gemini")])
+            let other = snap("demo.personal@example.com", "Pro", [
+                UsageWindow(name: "5 小時", usedPercent: 0, resetsAt: nil, headline: false, group: "Gemini", disabled: true),
+                UsageWindow(name: "每週", usedPercent: 100, resetsAt: now.addingTimeInterval(86400*3+3600), group: "Gemini"),
+                UsageWindow(name: "5 小時", usedPercent: 12, resetsAt: nil, group: "Claude / GPT"),
+                UsageWindow(name: "每週", usedPercent: 7, resetsAt: nil, group: "Claude / GPT")], offset: -1200)
+            model.states = [
+                "codex": ProviderState(snapshot: codex),
+                "claude": ProviderState(snapshot: claude),
+                "agy": ProviderState(snapshot: agy)]
+            var b = AccountBook()
+            b.active["agy"] = "demo.company@example.com"
+            b.records = [
+                AccountRecord(provider: "agy", key: "demo.personal@example.com", email: "demo.personal@example.com", snapshot: other, error: "上次實測，非即時", hasCredential: false)
+            ]
+            model.book = b
+            model.lastRefresh = now
+        } else {
+            let records = Store().load()
+            for p in model.providers {
+                if let snap = records[p.id] {
+                    let stale = now.timeIntervalSince(snap.fetchedAt) > 720 || snap.headline?.resetsAt.map { $0 <= now } == true
+                    model.states[p.id] = ProviderState(snapshot: snap, error: stale ? "資料為本機上次紀錄" : nil)
+                } else {
+                    model.states[p.id] = ProviderState(error: "尚未取得額度")
+                }
+            }
+            model.book = AccountVault().loadBook()
+            model.lastRefresh = model.states.values.compactMap { $0.snapshot?.fetchedAt }.max()
+        }
+        let base = args[i+1]
+        renderDashboardPNG(model, dark: false, to: base + "-light.png")
+        renderDashboardPNG(model, dark: true, to: base + "-dark.png")
+        // 展開並驗證帳號資訊仍保留；再驗證小螢幕與無法登入的狀態。
+        model.expandedAccounts = Set(model.providers.flatMap { p in model.book.others(p.id).map { p.id + "|" + $0.key } })
+        renderDashboardPNG(model, dark: false, to: base + "-expanded.png")
+        model.maxCardsHeight = 350
+        renderDashboardPNG(model, dark: true, to: base + "-short.png")
+        if args.contains("--render-dashboard-demo") {
+            model.maxCardsHeight = 10000; model.expandedAccounts = []
+            model.states["claude"] = ProviderState(error: "登入已過期，請重新登入", needsLogin: true)
+            model.states["codex"]?.error = "連線失敗：網路離線"
+            renderDashboardPNG(model, dark: false, to: base + "-states.png")
         }
         exit(0)
     }
@@ -81,10 +229,21 @@ if args.contains("--selftest") {
                 UsageWindow(name: "每週", usedPercent: 61, resetsAt: Date().addingTimeInterval(3 * 86400))],
                 fetchedAt: Date().addingTimeInterval(-1800), account: "me@example.com", accountKey: "a"),
             error: "連線失敗：網路離線")
+        model.states["agy"] = ProviderState(snapshot: Snapshot(plan: nil, windows: [
+            UsageWindow(name: "5 小時", usedPercent: 0, resetsAt: nil, headline: false, group: "Gemini", disabled: true),
+            UsageWindow(name: "每週", usedPercent: 100, resetsAt: Date().addingTimeInterval(2*86400), group: "Gemini"),
+            UsageWindow(name: "5 小時", usedPercent: 12, resetsAt: Date().addingTimeInterval(5400), group: "Claude / GPT"),
+            UsageWindow(name: "每週", usedPercent: 20, resetsAt: nil, group: "Claude / GPT")
+        ], fetchedAt: Date(), account: "person@example.com", accountKey: "person@example.com"))
         // 假的其他帳號：一個即時、一個舊紀錄且已過重置時間（應顯示回滿）。
         var demo = AccountBook()
         demo.active["codex"] = "a"
+        demo.active["agy"] = "person@example.com"
         demo.records = [
+            AccountRecord(provider: "agy", key: "work@example.com", email: "work@example.com", snapshot: Snapshot(plan: nil, windows: [
+                UsageWindow(name: "5 小時", usedPercent: 25, resetsAt: Date().addingTimeInterval(3600), group: "Gemini"),
+                UsageWindow(name: "每週", usedPercent: 40, resetsAt: Date().addingTimeInterval(3*86400), group: "Gemini")
+            ], fetchedAt: Date().addingTimeInterval(-600), account: "work@example.com", accountKey: "work@example.com"), error: "上次實測，非即時", hasCredential: false),
             AccountRecord(provider: "codex", key: "b", email: "work@example.com",
                           snapshot: Snapshot(plan: "team", windows: [UsageWindow(name: "每週", usedPercent: 35, resetsAt: Date().addingTimeInterval(2 * 86400))],
                                              fetchedAt: Date()), hasCredential: true),

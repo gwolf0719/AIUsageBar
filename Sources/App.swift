@@ -1,8 +1,14 @@
 import AppKit
+import CryptoKit
 import ServiceManagement
 import SwiftUI
+import UserNotifications
 
 // MARK: - 紀錄：~/Library/Application Support/AIUsageBar/
+
+func quotaWarningKey(_ email: String, _ title: String) -> String {
+    SHA256.hash(data: Data((email + "|" + title).utf8)).map { String(format: "%02x", $0) }.joined()
+}
 
 struct Store {
     let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -62,8 +68,10 @@ enum StatusRenderer {
             guard let w = state.snapshot?.headline else {
                 return StatusColumn(icon: p.id, label: p.short, top: "—", bottom: state.needsLogin ? "未登入" : "--", dim: true)
             }
-            return StatusColumn(icon: p.id, label: p.short, top: percentText(w.remaining), bottom: countdown(w.resetsAt, now: now),
-                                low: w.remaining < 20, dim: state.error != nil)
+            let health = QuotaHealth.assess(state, now: now)
+            let bottom = health == .login ? "未登入" : health == .stale ? "待更新" : countdown(w.resetsAt, now: now)
+            return StatusColumn(icon: p.id, label: p.short, top: percentText(w.remaining), bottom: bottom,
+                                low: w.remaining < 20, dim: !health.isFresh)
         }
     }
 
@@ -122,7 +130,7 @@ enum StatusRenderer {
         return image
     }
 
-    /// 驗證用：把狀態列圖像放大畫在白底上輸出成 PNG。
+    /// 驗證用：把狀態列圖像放大畫在淺灰底上輸出成 PNG。
     static func writePNG(_ image: NSImage, to path: String, scale: CGFloat = 4) throws {
         let size = NSSize(width: image.size.width + 12, height: image.size.height + 8)
         guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * scale), pixelsHigh: Int(size.height * scale),
@@ -131,7 +139,7 @@ enum StatusRenderer {
         rep.size = size
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-        NSColor.white.setFill()
+        NSColor(srgbRed: 0.93, green: 0.94, blue: 0.96, alpha: 1).setFill()
         NSRect(origin: .zero, size: size).fill()
         image.draw(in: NSRect(x: 6, y: 4, width: image.size.width, height: image.size.height))
         NSGraphicsContext.restoreGraphicsState()
@@ -142,7 +150,7 @@ enum StatusRenderer {
 // MARK: - App
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     static let pollInterval: TimeInterval = 300
 
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -162,8 +170,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     /// 使用者按了登入之後的這段時間內，每 15 秒查一次，登入完成能馬上反映。
     private var fastPollUntil = Date.distantPast
+    private var agyLoginPending = false
+    private var agyWaitingFrom: String?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let defaults = UserDefaults.standard
+        if let warnings = defaults.dictionary(forKey: "agyLowQuotaWarned"), warnings.keys.contains(where: { $0.contains("@") }) {
+            defaults.set(warnings.filter { !$0.key.contains("@") }, forKey: "agyLowQuotaWarned")
+        }
         for (id, snapshot) in store.load() { states[id] = ProviderState(snapshot: snapshot, error: "尚未更新") }
         book = vault.loadBook()
         item.autosaveName = "AIUsageBar"
@@ -176,6 +190,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let hosting = NSHostingController(rootView: DashboardView(model: model))
         hosting.sizingOptions = .preferredContentSize
         popover.contentViewController = hosting
+        popover.delegate = self
         popover.behavior = .transient
         popover.animates = true
         item.button?.target = self
@@ -183,6 +198,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         render()
         refresh()
+        if CommandLine.arguments.contains("--show-resources") {
+            model.tab = "guard"
+            DispatchQueue.main.async { [weak self] in self?.togglePopover() }
+        }
         if CommandLine.arguments.contains("--where") {
             // 診斷用：印出狀態列項目的實際位置後結束（瀏海機種項目太多時會被擠到看不見）。
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [item] in
@@ -199,6 +218,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, Date() < self.fastPollUntil else { return }
+                if self.agyLoginPending {
+                    let previous = self.agyWaitingFrom
+                    let current = await Task.detached { try? AgyProvider.currentEmail() }.value
+                    if let current, current != previous {
+                        self.agyLoginPending = false
+                        self.refresh()
+                        return
+                    }
+                }
                 // 只看本機登入狀態有沒有變（新帳號登入完成、或登入恢復），有變才真的去查網路。
                 let changed = allProviders.contains { p in
                     guard let source = p as? CredentialSource else { return false }
@@ -216,6 +244,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func popoverDidClose(_ notification: Notification) {
+        model.guardModel.visible = false
+        model.guardModel.confirming = false
+    }
+
     @objc private func togglePopover() {
         if popover.isShown {
             popover.performClose(nil)
@@ -225,10 +258,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.now = Date()
         // 卡片區最多到螢幕可用高度扣掉標題、底列與彈出框邊距，超過就捲動。
         if let screen = button.window?.screen ?? NSScreen.main {
-            model.maxCardsHeight = max(300, screen.visibleFrame.height - 150)
+            model.maxCardsHeight = max(230, screen.visibleFrame.height - 205)
         }
         model.launchAtLogin = SMAppService.mainApp.status == .enabled
         if Date().timeIntervalSince(lastRefresh) > 60 { refresh() }
+        model.guardModel.visible = true
+        if model.tab == "guard" { model.guardModel.refresh() }
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
     }
@@ -243,14 +278,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let s = r.snapshot, book.record(r.provider, r.key)?.snapshot?.windows != s.windows else { continue }
                 store.appendHistory(r.provider, s)
             }
+            notifyAgyLow(next["agy"]?.error == nil ? next["agy"]?.snapshot : nil)
             states = next
             book = nextBook
-            vault.saveBook(book)
+            try? vault.saveBook(book)
             store.save(states.compactMapValues(\.snapshot))
             lastRefresh = Date()
             model.lastRefresh = lastRefresh
             refreshing = false
             render()
+        }
+    }
+
+    /// 只對官方本次成功讀取的帳號提醒；低於 20% 時每個額度週期只提示一次。
+    private func notifyAgyLow(_ snapshot: Snapshot?) {
+        guard let snapshot, let account = snapshot.accountKey else { return }
+        let defaults = UserDefaults.standard
+        var warned = defaults.dictionary(forKey: "agyLowQuotaWarned") as? [String: String] ?? [:]
+        warned = warned.filter { !$0.key.contains("@") }
+        var fresh: [String] = []
+        var keys: [String: String] = [:]
+        for w in snapshot.windows where w.disabled != true {
+            let key = quotaWarningKey(account, w.title)
+            if w.remaining >= 20 { warned.removeValue(forKey: key); continue }
+            let cycle = w.resetsAt.map { String(Int($0.timeIntervalSince1970)) } ?? "unknown"
+            if warned[key] != cycle { keys[key] = cycle; fresh.append("\(w.title) \(percentText(w.remaining))") }
+        }
+        defaults.set(warned, forKey: "agyLowQuotaWarned")
+        guard !fresh.isEmpty else { return }
+        let center = UNUserNotificationCenter.current()
+        let titles = fresh.joined(separator: "・")
+        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            guard granted else { return }
+            let content = UNMutableNotificationContent()
+            content.title = "Antigravity CLI 額度偏低"
+            content.body = "\(titles)。請自行決定是否切換。"
+            content.sound = .default
+            UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)) { error in
+                guard error == nil else { return }
+                DispatchQueue.main.async {
+                    let defaults = UserDefaults.standard
+                    var current = defaults.dictionary(forKey: "agyLowQuotaWarned") as? [String: String] ?? [:]
+                    for (key, cycle) in keys { current[key] = cycle }
+                    defaults.set(current, forKey: "agyLowQuotaWarned")
+                }
+            }
         }
     }
 
@@ -263,6 +335,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: 帳號
 
     private func login(_ provider: Provider) {
+        if provider is AgyProvider {
+            if book.active[provider.id] != nil {
+                guard ask("手動切換 Antigravity CLI？", "agy 只支援目前 Google 帳號。此操作會先登出目前 CLI，請確認已結束執行中的工作，並在接下來的 Google 登入頁由你選擇帳號。舊帳號只保留額度紀錄。", confirm: "開啟手動登入") else { return }
+                guard canEditAccounts() else { return }
+                agyLoginPending = performLogin(AgyProvider.switchLogin)
+            } else {
+                popover.performClose(nil)
+                agyLoginPending = performLogin(provider.login)
+            }
+            agyWaitingFrom = book.active[provider.id]
+            fastPollUntil = Date().addingTimeInterval(300)
+            return
+        }
         popover.performClose(nil)
         // 登入新帳號會蓋掉 CLI 現在的登入：先把目前這份存起來，之後才切得回來。
         if let source = provider as? CredentialSource, let current = source.readActive() { vault.save(provider.id, current) }
@@ -281,13 +366,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return alert.runModal() == .alertFirstButtonReturn
     }
 
+    private func canEditAccounts() -> Bool {
+        if !refreshing { return true }
+        let alert = NSAlert()
+        alert.messageText = "正在更新額度，請稍後再操作帳號"
+        alert.runModal()
+        return false
+    }
+
     private func confirmSwitch(_ provider: Provider, _ key: String) {
+        guard canEditAccounts() else { return }
+        if provider is AgyProvider {
+            guard let target = book.record(provider.id, key),
+                  ask("手動登入 \(target.email)？", "官方 agy 沒有雙帳號登入切換指令；請先結束執行中的 CLI 工作。接下來只開啟官方登出／登入流程，由你選擇這個 Google 帳號。原額度紀錄保留。", confirm: "開啟手動登入") else { return }
+            guard canEditAccounts() else { return }
+            agyLoginPending = performLogin(AgyProvider.switchLogin)
+            agyWaitingFrom = book.active[provider.id]
+            fastPollUntil = Date().addingTimeInterval(300)
+            return
+        }
         guard let source = provider as? CredentialSource, let target = book.record(provider.id, key) else { return }
         let name = provider.title.components(separatedBy: "（").first ?? provider.title
         let current = book.active[provider.id].flatMap { book.record(provider.id, $0)?.email } ?? "目前的帳號"
         guard ask("把 \(name) 切換到 \(target.email)？",
                   "\(current) 的登入會先存起來，之後隨時可以切回來。已經開著的 \(provider.id == "claude" ? "claude" : "codex") 要重新開啟才會換成新帳號。",
                   confirm: "切換") else { return }
+        guard canEditAccounts() else { return }
         do {
             try switchAccount(source, provider: provider.id, to: key, vault: vault)
             refresh()
@@ -300,11 +404,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func confirmRemove(_ provider: Provider, _ key: String) {
-        guard let record = book.record(provider.id, key),
+        guard canEditAccounts(), let record = book.record(provider.id, key),
               ask("移除 \(record.email)？", "只會刪掉本工具存的登入副本與紀錄，不會登出 CLI，也不影響帳號本身。", confirm: "移除") else { return }
-        vault.delete(provider.id, key)
-        book.remove(provider.id, key)
-        vault.saveBook(book)
+        guard canEditAccounts(), book.active[provider.id] != key else { return }
+        do {
+            var updated = book
+            updated.remove(provider.id, key)
+            if provider is AgyProvider {
+                try vault.saveAgyAccounts(vault.agyAccounts().filter { $0 != key })
+                try vault.saveAgyBook(updated)
+            } else {
+                try vault.delete(provider.id, key)
+                try vault.saveBook(updated)
+            }
+            book = updated
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "移除未完整完成"
+            alert.informativeText = "請檢查本機檔案權限並重試。已移除的登入副本不會自動復原。"
+            alert.runModal()
+        }
     }
 
     private func openStore() {

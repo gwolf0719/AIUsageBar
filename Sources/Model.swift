@@ -9,6 +9,8 @@ struct UsageWindow: Codable, Equatable {
     var headline: Bool = true
     /// 同一家底下的模型群組（例如 Antigravity 的「Gemini」「Claude / GPT」）；nil 表示只有一組。
     var group: String? = nil
+    /// 官方回傳 disabled 的額度目前不適用，不能當成 100%。
+    var disabled: Bool? = nil
 
     var remaining: Double { max(0, min(100, 100 - usedPercent)) }
     /// 含群組的完整名稱，例如「Gemini 每週」。
@@ -35,7 +37,7 @@ struct Snapshot: Codable, Equatable {
 
     /// 狀態列顯示的視窗：headline 視窗中剩餘最少的那個。
     var headline: UsageWindow? {
-        windows.filter(\.headline).min { $0.remaining < $1.remaining }
+        windows.filter { $0.headline && $0.disabled != true }.min { $0.remaining < $1.remaining }
     }
 
     /// 所有額度視窗中，下一個（還沒過的）重置時間點。
@@ -71,6 +73,26 @@ protocol Provider: Sendable {
     var title: String { get }
     var login: LoginAction { get }
     func fetch() async throws -> Snapshot
+}
+
+// MARK: - 工作台狀態（不把舊資料或停用的額度當作即時可用）
+
+enum QuotaHealth: Equatable {
+    case ample, watch, critical, exhausted, stale, login, unknown
+
+    static func assess(_ state: ProviderState, now: Date = Date()) -> QuotaHealth {
+        if state.needsLogin { return .login }
+        if state.error != nil { return .stale }
+        guard let window = state.snapshot?.headline else { return .unknown }
+        if let reset = window.resetsAt, reset <= now { return .stale }
+        if window.remaining <= 0 { return .exhausted }
+        if window.remaining < 20 { return .critical }
+        if window.remaining < 50 { return .watch }
+        return .ample
+    }
+
+    var isLow: Bool { self == .watch || self == .critical || self == .exhausted }
+    var isFresh: Bool { self == .ample || isLow }
 }
 
 // MARK: - 格式化

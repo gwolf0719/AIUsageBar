@@ -34,6 +34,17 @@ func runSelfTest() -> Bool {
     check("ISO 含小數秒", parseISO("2026-11-16T08:03:10.123456+00:00") != nil)
     check("ISO 不含小數秒", parseISO("2026-11-22T14:15:38Z") != nil)
 
+    // 工作台摘要不把不同方案平均，也不把過期、未登入或停用的資料當可用。
+    func status(_ remaining: Double, reset: Date? = nil, disabled: Bool? = nil, error: String? = nil, login: Bool = false) -> QuotaHealth {
+        let snapshot = Snapshot(plan: nil, windows: [UsageWindow(name: "每週", usedPercent: 100-remaining, resetsAt: reset, disabled: disabled)], fetchedAt: now)
+        return QuotaHealth.assess(ProviderState(snapshot: snapshot, error: error, needsLogin: login), now: now)
+    }
+    check("工作台：50% 正常，20% 偏低，低於 20% 快用完，0% 已用完",
+          status(50) == .ample && status(20) == .watch && status(19) == .critical && status(0) == .exhausted)
+    check("工作台：過重置時間未重新查詢仍待更新，不是假 100%", status(0, reset: now.addingTimeInterval(-1)) == .stale)
+    check("工作台：停用視窗或空資料不計為充足", status(100, disabled: true) == .unknown && QuotaHealth.assess(ProviderState(), now: now) == .unknown)
+    check("工作台：錯誤與未登入不能計為可用", status(90, error: "offline") == .stale && status(90, error: "login", login: true) == .login)
+
     // Codex（形狀取自 2026-11-16 實測回應）
     let codex = try? CodexProvider.parse(json("""
     {"plan_type":"prolite","rate_limit":{"allowed":true,"primary_window":{"used_percent":73,"limit_window_seconds":604800,
@@ -60,6 +71,39 @@ func runSelfTest() -> Bool {
     check("Claude：重置時間可解析", claude?.windows.first?.resetsAt != nil && claude?.windows.last?.resetsAt == nil)
     check("Claude：方案名稱", ClaudeProvider.planName(["subscriptionType": "max", "rateLimitTier": "default_claude_max_5x"]) == "Max 5x")
     check("Claude：空回應要報錯", (try? ClaudeProvider.parse(json("{}"))) == nil)
+
+    check("Antigravity：唯一入口為 agy CLI，無桌面版重複卡片", allProviders.map(\.id) == ["codex", "claude", "agy"])
+    if case .terminal(_, let command) = AgyProvider.switchLogin {
+        check("agy：手動切換只走官方 CLI", command.contains("agy logout && agy login") && !command.contains("Antigravity.app"))
+    } else { check("agy：手動切換只走官方 CLI", false) }
+
+    // 官方 agy 1.6.4 JSON：0% 是用完，disabled 不能顯示為 100%，未知重置時間保持 nil。
+    let agy = try? AgyProvider.parse(json("""
+    {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+      {"name":"Gemini Models","buckets":[
+        {"window":"weekly","remaining_fraction":0,"reset_time":"2026-12-28T02:33:27Z"},
+        {"window":"5h","disabled":true,"remaining_fraction":1}]},
+      {"name":"Claude and GPT models","buckets":[
+        {"window":"weekly","remaining_fraction":1},{"window":"5h","remaining_fraction":0.37}]}
+    ]}}}
+    """), email: "PERSON@example.com", now: now)
+    check("agy：分組、5 小時與每週、帳號歸屬", agy?.accountKey == "person@example.com" && agy?.windows.map(\.name) == ["5 小時", "每週", "5 小時", "每週"])
+    check("agy：disabled 不參與 headline", agy?.windows.first?.disabled == true && agy?.windows.first?.headline == false && agy?.headline?.remaining == 0)
+    check("agy：0% 與空重置時間保留", agy?.windows[1].resetsAt == parseISO("2026-12-28T02:33:27Z") && agy?.windows[2].resetsAt == nil && abs((agy?.windows[2].remaining ?? 0) - 37) < 0.0001)
+    check("agy：只認官方 status 帳號", AgyProvider.email(fromStatus: "Signed in as PERSON@example.com (Google OAuth).") == "person@example.com" && AgyProvider.email(fromStatus: "Not signed in.") == nil)
+    check("agy：錯誤回應不可當作額度", (try? AgyProvider.parse(json(#"{"status":"ERROR"}"#), email: "person@example.com")) == nil)
+    if let agy {
+        var b = AccountBook()
+        let tracked = ["person@example.com", "work@example.com"]
+        let first = applyAgyResult(.success(agy), tracked: tracked, book: &b, now: now)
+        check("agy：雙帳號已指定但未登入不能偽造額度", first.snapshot == agy && b.active["agy"] == tracked[0] && b.record("agy", tracked[1])?.snapshot == nil)
+        var work = agy
+        work.account = tracked[1]; work.accountKey = tracked[1]; work.windows[1].usedPercent = 30
+        let second = applyAgyResult(.success(work), tracked: tracked, book: &b, now: now)
+        check("agy：切換成不同帳號不覆蓋前次額度", second.snapshot == work && b.active["agy"] == tracked[1] && b.record("agy", tracked[0])?.snapshot == agy && b.record("agy", tracked[0])?.error != nil)
+        let failed = applyAgyResult(.failure(UsageError("離線")), tracked: tracked, book: &b, now: now)
+        check("agy：查詢失敗不宣稱現在帳號或清除已存數值", failed.snapshot == nil && b.active["agy"] == nil && b.record("agy", tracked[1])?.snapshot == work)
+    }
 
     // Gemini / Antigravity（形狀取自 2026-11-16 本機實測回應）
     let gemini = try? GeminiProvider.parse(json("""
@@ -184,6 +228,12 @@ func runSelfTest() -> Bool {
     let codexAuth = fakeCodexAuth(email: "a@example.com", account: "acc-1", exp: now.addingTimeInterval(86400))
     let cred = CodexProvider.credential(from: codexAuth)
     check("Codex：從 JWT 認出帳號", cred?.email == "a@example.com" && cred?.key == "acc-1|a@example.com")
+    var measured = stale
+    measured.accountKey = cred?.key
+    check("查詢後核對目前帳號並排除登出", matchesActiveAccount(measured, cred) && !matchesActiveAccount(measured, nil))
+    measured.accountKey = "another"
+    check("帳號切換時捨棄舊額度", !matchesActiveAccount(measured, cred))
+    check("通知去重鍵不含信箱", !quotaWarningKey("a@example.com", "5h").contains("@"))
     check("JWT：壞格式回傳 nil", jwtClaims("abc") == nil)
     check("鑰匙圈屬性解析", keychainAttribute("acct", in: "    \"acct\"<blob>=\"me\"\n    \"svce\"<blob>=\"x\"") == "me")
     var book = AccountBook()

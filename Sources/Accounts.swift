@@ -90,8 +90,9 @@ struct AccountVault {
         try? writePrivateFile(data, to: url(provider, credential.key).path)
     }
 
-    func delete(_ provider: String, _ key: String) {
-        try? FileManager.default.removeItem(at: url(provider, key))
+    func delete(_ provider: String, _ key: String) throws {
+        do { try FileManager.default.removeItem(at: url(provider, key)) }
+        catch CocoaError.fileNoSuchFile { return }
     }
 
     /// 切換前把會被改寫的設定檔留一份。
@@ -100,19 +101,83 @@ struct AccountVault {
         try? writePrivateFile(data, to: dir.appendingPathComponent("backup-\(name)").path)
     }
 
-    var bookURL: URL { dir.appendingPathComponent("accounts.json") }
-
-    func loadBook() -> AccountBook {
-        (try? Data(contentsOf: bookURL)).flatMap { try? Self.decoder.decode(AccountBook.self, from: $0) } ?? AccountBook()
+    // 只保存使用者指定的帳號 email，與其他 CLI 的憑證副本完全分開。
+    private var agyAccountsURL: URL { dir.appendingPathComponent("agy-accounts.json") }
+    func agyAccounts() -> [String] {
+        guard let data = try? Data(contentsOf: agyAccountsURL),
+              let values = try? JSONDecoder().decode([String].self, from: data) else { return [] }
+        return values.compactMap(AgyProvider.normalizeEmail)
+    }
+    func saveAgyAccounts(_ values: [String]) throws {
+        let emails = Array(Set(values.compactMap(AgyProvider.normalizeEmail))).sorted()
+        guard emails.count == values.count else { throw SwitchError.missing("帳號 email 無效或重複") }
+        try writePrivateFile(try JSONEncoder().encode(emails), to: agyAccountsURL.path)
     }
 
-    func saveBook(_ book: AccountBook) {
-        guard let data = try? Self.encoder.encode(book) else { return }
-        try? writePrivateFile(data, to: bookURL.path)
+    var bookURL: URL { dir.appendingPathComponent("accounts.json") }
+
+    private var agyBookURL: URL { dir.appendingPathComponent("agy-usage.json") }
+    func loadBook() -> AccountBook {
+        var book = (try? Data(contentsOf: bookURL)).flatMap { try? Self.decoder.decode(AccountBook.self, from: $0) } ?? AccountBook()
+        if let data = try? Data(contentsOf: agyBookURL), let agy = try? Self.decoder.decode(AccountBook.self, from: data) {
+            book.records.removeAll { $0.provider == "agy" }
+            book.records += agy.records.filter { $0.provider == "agy" }
+            book.active["agy"] = agy.active["agy"]
+        }
+        return book
+    }
+
+    func saveAgyBook(_ book: AccountBook) throws {
+        var agy = AccountBook()
+        agy.records = book.records.filter { $0.provider == "agy" }
+        agy.active["agy"] = book.active["agy"]
+        try writePrivateFile(try Self.encoder.encode(agy), to: agyBookURL.path)
+    }
+
+    func saveBook(_ book: AccountBook) throws {
+        var legacy = book
+        legacy.records.removeAll { $0.provider == "agy" }
+        legacy.active["agy"] = nil
+        let data = try Self.encoder.encode(legacy)
+        try writePrivateFile(data, to: bookURL.path)
+        try saveAgyBook(book)
     }
 }
 
 // MARK: - 更新與切換
+
+/// 官方 agy 無指定帳號查詢：只保存實測，避免在切換競態或重置後錯置資料。
+func applyAgyResult(_ result: Result<Snapshot, UsageError>?, tracked: [String], book: inout AccountBook, now: Date = Date()) -> ProviderState {
+    let id = "agy"
+    for email in tracked where book.record(id, email) == nil {
+        book.upsert(AccountRecord(provider: id, key: email, email: email, error: "尚未以此帳號登入 agy 查詢", hasCredential: false))
+    }
+    for var record in book.records.filter({ $0.provider == id }) {
+        record.error = record.snapshot == nil ? "尚未以此帳號登入 agy 查詢" : "上次實測，非即時"
+        record.hasCredential = false
+        book.upsert(record)
+    }
+    book.active[id] = nil
+    switch result {
+    case .success(let snapshot)?:
+        if let email = snapshot.accountKey {
+            book.active[id] = email
+            book.upsert(AccountRecord(provider: id, key: email, email: email, snapshot: snapshot, hasCredential: false, lastActive: now))
+            return ProviderState(snapshot: snapshot)
+        }
+        return ProviderState(error: "agy 帳號識別失敗")
+    case .failure(let e)?:
+        return ProviderState(error: e.message, needsLogin: e.needsLogin)
+    case nil:
+        return ProviderState(error: "agy 尚未更新")
+    }
+}
+
+
+func matchesActiveAccount(_ snapshot: Snapshot, _ current: SavedCredential?) -> Bool {
+    guard let current else { return false }
+    return current.key == snapshot.accountKey
+}
 
 /// 一輪更新：先查使用中的帳號，再用存下的憑證查其他帳號。回傳新的狀態與帳號簿。
 func refreshEverything(_ providers: [Provider], states old: [String: ProviderState], book old_book: AccountBook,
@@ -122,13 +187,17 @@ func refreshEverything(_ providers: [Provider], states old: [String: ProviderSta
     var book = old_book
 
     for p in providers {
+        if p is AgyProvider {
+            states[p.id] = applyAgyResult(results[p.id], tracked: vault.agyAccounts(), book: &book, now: now)
+            continue
+        }
         let source = p as? CredentialSource
         let current = source?.readActive()
         if let current { vault.save(p.id, current) }
 
         switch results[p.id] {
         case .success(let snapshot)?:
-            if source is ClaudeProvider, let snapshotKey = snapshot.accountKey, snapshotKey != current?.key {
+            if source != nil && !matchesActiveAccount(snapshot, current) {
                 states[p.id] = ProviderState(snapshot: old[p.id]?.snapshot.flatMap { $0.accountKey == current?.key ? $0 : nil },
                                              error: "使用中的帳號已變更，稍後會重新查詢")
             } else {
@@ -136,7 +205,7 @@ func refreshEverything(_ providers: [Provider], states old: [String: ProviderSta
             }
         case .failure(let error)?:
             // 換了帳號（或登出）就不要沿用前一個帳號的舊數字。
-            let keep = states[p.id]?.snapshot.flatMap { s in current == nil || s.accountKey == nil || s.accountKey == current?.key ? s : nil }
+            let keep = states[p.id]?.snapshot.flatMap { s in source == nil || matchesActiveAccount(s, current) ? s : nil }
             states[p.id] = ProviderState(snapshot: keep, error: error.message, needsLogin: error.needsLogin)
         case nil:
             break

@@ -381,7 +381,7 @@ final class LocalhostTrust: NSObject, URLSessionDelegate {
 }
 
 struct GeminiProvider: Provider {
-    let id = "gemini", short = "GM", title = "Gemini（Antigravity）"
+    let id = "gemini", short = "GM", title = "Gemini（Antigravity App）"
     let login = LoginAction.openApp(path: "/Applications/Antigravity.app")
     private static let local = URLSession(configuration: .ephemeral, delegate: LocalhostTrust(), delegateQueue: nil)
 
@@ -516,7 +516,8 @@ func fetchAll(_ providers: [Provider]) async -> [String: Result<Snapshot, UsageE
     }
 }
 
-let allProviders: [Provider] = [CodexProvider(), ClaudeProvider(), GeminiProvider()]
+// Antigravity 的唯一正式入口走官方 agy CLI，舊 desktop parser 保留給舊資料相容測試。
+let allProviders: [Provider] = [CodexProvider(), ClaudeProvider(), AgyProvider()]
 
 // MARK: - 登入
 
@@ -551,7 +552,8 @@ func performLogin(_ action: LoginAction) -> Bool {
             try loginScript(title: title, command: command).write(to: url, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
         } catch { return false }
-        // .command 檔交給終端機開啟：不需要「自動化」權限，也不需要 AppleScript。
-        return NSWorkspace.shared.open(url)
+        // 指定 macOS Terminal，不能依 .command 檔案的預設 App（可能被其他 App 接管）。
+        // open 只啟動使用者看得到的終端機視窗，不在背景進行登入。
+        return shell("/usr/bin/open", ["-a", "Terminal", url.path]) != nil
     }
 }
